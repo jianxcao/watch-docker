@@ -62,12 +62,18 @@ jobs:
             echo "tag=v$VERSION" >> $GITHUB_OUTPUT
             echo "is_release=true" >> $GITHUB_OUTPUT
           else
-            # 手动触发
-            VERSION="${{ github.event.inputs.tag }}"
+            # 手动触发（若传入 v0.2.2，version 去 v 前缀与 tag 触发保持一致）
+            RAW_TAG="${{ github.event.inputs.tag }}"
+            VERSION="${RAW_TAG#v}"
             echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "tag=$VERSION" >> $GITHUB_OUTPUT
+            echo "tag=$RAW_TAG" >> $GITHUB_OUTPUT
             echo "is_release=false" >> $GITHUB_OUTPUT
           fi
+          BUILD_TIME="${{ github.event.head_commit.timestamp }}"
+          if [ -z "$BUILD_TIME" ]; then
+            BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          fi
+          echo "build_time=$BUILD_TIME" >> $GITHUB_OUTPUT
           echo "提取的版本号: $VERSION"
 
       - name: Login to Docker Hub
@@ -106,7 +112,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.extract_version.outputs.version }}
             COMMIT=${{ github.sha }}
-            BUILD_TIME=${{ github.event.head_commit.timestamp }}
+            BUILD_TIME=${{ steps.extract_version.outputs.build_time }}
 
       - name: Generate build summary
         run: |

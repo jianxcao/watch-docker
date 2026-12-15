@@ -1,5 +1,5 @@
-# 前端构建阶段
-FROM node:24-alpine AS frontend-builder
+# 前端构建阶段（在构建机原生架构执行，避免 QEMU 下 Vite 8/Rolldown ARM64 SIGILL 并跨架构复用产物）
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
 
 # 设置工作目录
 WORKDIR /app
@@ -19,8 +19,8 @@ COPY frontend/ .
 # 构建前端应用
 RUN pnpm build
 
-# 后端构建阶段
-FROM golang:1.26-alpine AS backend-builder
+# 后端构建阶段（在构建机原生架构通过 Go 交叉编译目标平台二进制）
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS backend-builder
 
 # 添加平台参数，由 Docker buildx 自动提供
 ARG TARGETPLATFORM
