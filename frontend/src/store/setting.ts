@@ -95,20 +95,28 @@ export const useSettingStore = defineStore('setting', () => {
     themeVars.value = val
   }
 
-  // 获取系统信息（按当前 token 去重并发请求，避免未认证请求覆盖已认证结果）
+  let systemInfoFetchSeq = 0
+
+  // 获取系统信息（按当前 token 去重并发请求，并以递增序号防止旧请求覆盖新状态）
   async function fetchSystemInfo(force = false): Promise<SystemInfo | null> {
     const reqToken = getToken() || ''
     if (!force && systemInfoInFlight && lastFetchedToken === reqToken) {
       return systemInfoInFlight
     }
 
+    const reqSeq = ++systemInfoFetchSeq
     lastFetchedToken = reqToken
     systemInfoLoading.value = true
 
     const reqPromise: Promise<SystemInfo | null> = (async (): Promise<SystemInfo | null> => {
       try {
         const res = await authApi.getInfo()
-        if (res.code === 0 && res.data?.info && (getToken() || '') === reqToken) {
+        if (
+          res.code === 0 &&
+          res.data?.info &&
+          reqSeq === systemInfoFetchSeq &&
+          (getToken() || '') === reqToken
+        ) {
           systemInfo.value = res.data.info
           return res.data.info
         }

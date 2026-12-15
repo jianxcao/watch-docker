@@ -61,7 +61,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed, nextTick, onBeforeUnmount } from 'vue'
 import { useWebSocket } from '@vueuse/core'
 import { useMessage } from 'naive-ui'
 import {
@@ -184,24 +184,30 @@ const progressProtocol = createComposeCreateProgressProtocol({
   },
 })
 
+let isUnmounted = false
+
 // 使用 VueUse 的 useWebSocket（保持响应式 wsUrl，禁用自动连接与无响应应用层心跳）
-const { send, open, close } = useWebSocket(wsUrl, {
+const { ws, send, open, close } = useWebSocket(wsUrl, {
   immediate: false,
   autoConnect: false,
   autoReconnect: false,
   heartbeat: false,
-  onMessage: (_ws, event) => {
+  onMessage: (socket, event) => {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     progressProtocol.handleMessage(event.data)
   },
-  onConnected: (_ws) => {
+  onConnected: (socket) => {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     if (status.value !== 'connecting') {
       return
     }
     status.value = 'creating'
     writeLine('\x1b[32m=== 连接成功，开始创建项目 ===\x1b[0m\r\n')
-    if (_ws) {
-      _ws.binaryType = 'arraybuffer'
-    }
+    socket.binaryType = 'arraybuffer'
     // 发送创建请求（优先使用 start() 时快照的请求参数，避免异步建连期间属性漂移）
     const req = pendingRequest.value ?? (props.projectName && props.yamlContent
       ? {
@@ -215,15 +221,30 @@ const { send, open, close } = useWebSocket(wsUrl, {
       send(JSON.stringify(buildComposeCreateUpPayload(req)))
     }
   },
-  onError: () => {
+  onError: (socket) => {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
+    if (status.value === 'success' || status.value === 'error' || status.value === 'idle') {
+      return
+    }
     status.value = 'error'
     writeLine('\x1b[31m✗ WebSocket 连接错误\x1b[0m\r\n')
     message.error('连接失败')
     emit('error', 'WebSocket 连接错误')
   },
-  onDisconnected: () => {
+  onDisconnected: (socket) => {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     void progressProtocol.handleDisconnected()
   },
+})
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  progressProtocol.reset()
+  close()
 })
 
 // 开始创建

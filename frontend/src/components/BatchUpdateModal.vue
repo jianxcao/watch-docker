@@ -102,7 +102,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive, watch } from 'vue'
+import { ref, computed, reactive, watch, onBeforeUnmount } from 'vue'
 import { useWebSocket } from '@vueuse/core'
 import { useSettingStore } from '@/store/setting'
 import { useContainerStore } from '@/store/container'
@@ -157,14 +157,22 @@ const wsUrl = computed(() => {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base
 })
 
-const { open, close: wsClose } = useWebSocket(wsUrl, {
+let isUnmounted = false
+
+const { ws, open, close: wsClose } = useWebSocket(wsUrl, {
   immediate: false,
   autoConnect: false,
   autoReconnect: false,
-  onConnected() {
+  onConnected(socket) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     isConnecting.value = false
   },
-  onMessage(_ws, event) {
+  onMessage(socket, event) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     if (typeof event.data === 'string') {
       try {
         handleMessage(JSON.parse(event.data))
@@ -173,18 +181,29 @@ const { open, close: wsClose } = useWebSocket(wsUrl, {
       }
     }
   },
-  onError() {
+  onError(socket) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     isConnecting.value = false
     if (isStarted.value && !isAllDone.value) {
       markInFlightFailed('WebSocket 连接错误')
     }
   },
-  onDisconnected() {
+  onDisconnected(socket) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     isConnecting.value = false
     if (isStarted.value && !isAllDone.value) {
       markInFlightFailed('更新连接意外断开')
     }
   },
+})
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  wsClose()
 })
 
 const completedCount = computed(

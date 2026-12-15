@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { formatBytes } from '@/common/utils'
 
@@ -21,6 +21,18 @@ export function useXhrUpload() {
   const totalSize = ref(0)
   const currentFileName = ref('')
   const uploadSpeed = ref('')
+  let activeXhr: XMLHttpRequest | null = null
+  let isUnmounted = false
+
+  // 中止当前上传
+  const abort = () => {
+    if (activeXhr) {
+      const xhr = activeXhr
+      activeXhr = null
+      xhr.abort()
+    }
+    uploading.value = false
+  }
 
   // 重置状态
   const resetState = () => {
@@ -36,6 +48,10 @@ export function useXhrUpload() {
   const upload = async (options: UploadOptions): Promise<void> => {
     const { url, file, formData = new FormData(), getToken, onSuccess, onError } = options
 
+    if (activeXhr) {
+      abort()
+    }
+
     if (!formData.has('file')) {
       formData.append('file', file)
     }
@@ -50,9 +66,19 @@ export function useXhrUpload() {
 
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest()
+      activeXhr = xhr
+
+      const clearIfActive = () => {
+        if (activeXhr === xhr) {
+          activeXhr = null
+        }
+      }
 
       // 监听上传进度
       xhr.upload.addEventListener('progress', (event) => {
+        if (isUnmounted || activeXhr !== xhr) {
+          return
+        }
         if (event.lengthComputable) {
           const progress = Math.round((event.loaded / event.total) * 100)
           uploadProgress.value = progress
@@ -74,7 +100,12 @@ export function useXhrUpload() {
 
       // 处理响应
       xhr.addEventListener('load', () => {
+        clearIfActive()
         uploading.value = false
+        if (isUnmounted) {
+          resolve()
+          return
+        }
         if (xhr.status === 200) {
           try {
             const response = JSON.parse(xhr.responseText)
@@ -113,24 +144,39 @@ export function useXhrUpload() {
       })
 
       xhr.addEventListener('error', () => {
+        clearIfActive()
+        uploading.value = false
+        if (isUnmounted) {
+          resolve()
+          return
+        }
         const errorMsg = '网络错误'
         message.error(errorMsg)
-        uploading.value = false
         onError?.(new Error(errorMsg))
         reject(new Error(errorMsg))
       })
 
       xhr.addEventListener('abort', () => {
-        const errorMsg = '上传已取消'
+        clearIfActive()
         uploading.value = false
+        if (isUnmounted) {
+          resolve()
+          return
+        }
+        const errorMsg = '上传已取消'
         onError?.(new Error(errorMsg))
         reject(new Error(errorMsg))
       })
 
       xhr.addEventListener('timeout', () => {
+        clearIfActive()
+        uploading.value = false
+        if (isUnmounted) {
+          resolve()
+          return
+        }
         const errorMsg = '上传超时'
         message.error(errorMsg)
-        uploading.value = false
         onError?.(new Error(errorMsg))
         reject(new Error(errorMsg))
       })
@@ -145,15 +191,23 @@ export function useXhrUpload() {
         }
         xhr.send(formData)
       } catch (err) {
+        clearIfActive()
         console.error('获取token失败:', err)
         const errorMsg = '获取认证信息失败'
-        message.error(errorMsg)
+        if (!isUnmounted) {
+          message.error(errorMsg)
+          onError?.(err)
+        }
         uploading.value = false
-        onError?.(err)
         reject(new Error(errorMsg))
       }
     })
   }
+
+  onBeforeUnmount(() => {
+    isUnmounted = true
+    abort()
+  })
 
   return {
     // 状态
@@ -164,6 +218,7 @@ export function useXhrUpload() {
     currentFileName,
     uploadSpeed,
     // 方法
+    abort,
     resetState,
     upload,
     formatFileSize: formatBytes,

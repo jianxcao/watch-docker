@@ -102,16 +102,51 @@ const removeVolume = (index: number) => {
   updateVolumes()
 }
 
+const KNOWN_BIND_OPTIONS = new Set([
+  'ro',
+  'rw',
+  'z',
+  'Z',
+  'rprivate',
+  'private',
+  'rshared',
+  'shared',
+  'rslave',
+  'slave',
+  'nocopy',
+  'cached',
+  'delegated',
+  'consistent',
+])
+
+const isBindOptionsSegment = (segment: string): boolean => {
+  const trimmed = segment.trim()
+  if (!trimmed || trimmed.startsWith('/')) {
+    return false
+  }
+  const tokens = trimmed
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean)
+  return tokens.length > 0 && tokens.every((t) => KNOWN_BIND_OPTIONS.has(t))
+}
+
+const formatBindLine = (item: VolumeItem): string => {
+  const opts: string[] = []
+  if (item.readonly) {
+    opts.push('ro')
+  }
+  if (item.extraOptions?.length) {
+    opts.push(...item.extraOptions)
+  }
+  const suffix = opts.length > 0 ? `:${opts.join(',')}` : ''
+  return `${item.source.trim()}:${item.target.trim()}${suffix}`
+}
+
 const updateVolumes = () => {
   const newBinds = formValue.value.volumeList
     .filter((item) => item.source.trim() && item.target.trim())
-    .map((item) => {
-      let bind = `${item.source.trim()}:${item.target.trim()}`
-      if (item.readonly) {
-        bind += ':ro'
-      }
-      return bind
-    })
+    .map(formatBindLine)
 
   formValue.value.binds = newBinds
   formValue.value.volumeText = newBinds.join('\n')
@@ -130,11 +165,17 @@ const parseVolumeText = (text: string) => {
     const parts = trimmedLine.split(':')
     const lastPart = parts[parts.length - 1]
     let readonly = false
+    let extraOptions: string[] = []
     let source = ''
     let target = ''
 
-    if (parts.length >= 3 && (lastPart === 'ro' || lastPart === 'rw')) {
-      readonly = lastPart === 'ro'
+    if (parts.length >= 3 && isBindOptionsSegment(lastPart)) {
+      const tokens = lastPart
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+      readonly = tokens.includes('ro')
+      extraOptions = tokens.filter((t) => t !== 'ro' && t !== 'rw')
       target = parts[parts.length - 2].trim()
       source = parts.slice(0, -2).join(':').trim()
     } else if (parts.length >= 2) {
@@ -143,8 +184,14 @@ const parseVolumeText = (text: string) => {
     }
 
     if (source && target) {
-      newVolumeList.push({ source, target, readonly })
-      newBinds.push(`${source}:${target}${readonly ? ':ro' : ''}`)
+      const item: VolumeItem = {
+        source,
+        target,
+        readonly,
+        ...(extraOptions.length > 0 ? { extraOptions } : {}),
+      }
+      newVolumeList.push(item)
+      newBinds.push(formatBindLine(item))
     }
   })
 

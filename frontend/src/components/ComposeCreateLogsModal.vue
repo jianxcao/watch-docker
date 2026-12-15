@@ -43,7 +43,7 @@ import { useSettingStore } from '@/store/setting'
 import { useComposeStore } from '@/store/compose'
 import { TrashOutline } from '@vicons/ionicons5'
 import { useThemeVars } from 'naive-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { buildComposeManagedActionSocketUrl } from './composeActionMenus'
 
 interface Props {
@@ -75,9 +75,15 @@ const socketUrl = computed(() => {
   return buildComposeManagedActionSocketUrl('up', props.project, settingStore.getToken())
 })
 
+const activeProjectName = ref('')
+
 const handleClose = () => {
   logsStreamViewRef.value?.close()
-  composeStore.clearOperationState(props.project?.name ?? '')
+  const targetName = activeProjectName.value || props.project?.name || ''
+  activeProjectName.value = ''
+  if (targetName) {
+    composeStore.clearOperationState(targetName)
+  }
   composeStore.fetchProjects(true)
 }
 
@@ -87,7 +93,15 @@ const handleClearLogs = () => {
 
 watch(show, (val) => {
   if (val && props.project) {
+    activeProjectName.value = props.project.name
     composeStore.setOperationState(props.project.name, { type: 'creating' })
+  }
+})
+
+onBeforeUnmount(() => {
+  if (activeProjectName.value) {
+    composeStore.clearOperationState(activeProjectName.value)
+    activeProjectName.value = ''
   }
 })
 </script>

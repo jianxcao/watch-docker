@@ -44,6 +44,7 @@ const detailLockKey = (config: IAxiosRequestConfig, promise: Promise<any>) => {
   }
   if (cur.length && s2.test(lockKey)) {
     const p = cur[0].promise
+    promise.catch(() => {})
     config.source?.cancel()
     return p
   }

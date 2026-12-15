@@ -372,14 +372,21 @@ const wsUrl = computed(() => {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base
 })
 
+const connectionStatus = ref<'CONNECTING' | 'OPEN' | 'CLOSED'>('CLOSED')
+let isUnmounted = false
+
 // 使用 VueUse 的 useWebSocket
-const { status, open, close } = useWebSocket(wsUrl, {
+const { ws, open: rawOpen, close: rawClose } = useWebSocket(wsUrl, {
   // 自动重连配置
   autoReconnect: {
     retries: 5,
     delay: 3000,
     onFailed() {
+      if (isUnmounted) {
+        return
+      }
       console.error('容器统计 WebSocket 重连失败，已达到最大重试次数')
+      connectionStatus.value = 'CLOSED'
       loading.value = false
       error.value = '连接失败，已达到最大重试次数'
       message.error('无法连接到容器统计服务')
@@ -395,18 +402,27 @@ const { status, open, close } = useWebSocket(wsUrl, {
   autoClose: true,
 
   // 连接成功回调（保持 loading，直到收到首帧统计数据）
-  onConnected(ws) {
-    console.log('容器统计 WebSocket 连接已建立')
-    error.value = ''
-    // 设置二进制类型
-    if (ws) {
-      ws.binaryType = 'arraybuffer'
+  onConnected(socket) {
+    if (isUnmounted || socket !== ws.value) {
+      return
     }
+    console.log('容器统计 WebSocket 连接已建立')
+    connectionStatus.value = 'OPEN'
+    error.value = ''
+    if (!detailStats.value) {
+      loading.value = true
+    }
+    // 设置二进制类型
+    socket.binaryType = 'arraybuffer'
   },
 
   // 连接断开回调
-  onDisconnected(_, event) {
+  onDisconnected(socket, event) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     console.log('容器统计 WebSocket 连接已断开:', event.code, event.reason)
+    connectionStatus.value = 'CLOSED'
     loading.value = false
     if (!error.value) {
       error.value = ''
@@ -414,27 +430,40 @@ const { status, open, close } = useWebSocket(wsUrl, {
   },
 
   // 错误回调
-  onError(_, event) {
+  onError(socket, event) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     console.error('容器统计 WebSocket 错误:', event)
+    connectionStatus.value = 'CLOSED'
     error.value = 'WebSocket 连接错误'
     loading.value = false
     message.error('容器统计连接失败')
   },
 
   // 消息回调（兼容 ArrayBuffer、Blob 与文本 JSON）
-  async onMessage(_, event) {
+  async onMessage(socket, event) {
+    if (isUnmounted || socket !== ws.value) {
+      return
+    }
     try {
       let rawText: string
       if (event.data instanceof ArrayBuffer) {
         rawText = new TextDecoder('utf-8').decode(event.data)
       } else if (event.data instanceof Blob) {
         rawText = await event.data.text()
+        if (isUnmounted || socket !== ws.value) {
+          return
+        }
       } else if (typeof event.data === 'string') {
         rawText = event.data
       } else {
         return
       }
       const data = JSON.parse(rawText)
+      if (isUnmounted || socket !== ws.value) {
+        return
+      }
       const newStats = data as ContainerDetailStats
       const currentTime = new Date(newStats.read).getTime()
 
@@ -523,17 +552,18 @@ function calculateNetworkStats(timeDiff: number, newStats: ContainerDetailStats)
 }
 
 // 连接状态
-const isConnected = computed(() => status.value === 'OPEN')
+const isConnected = computed(() => connectionStatus.value === 'OPEN')
 
 // 启动连接
 const connect = () => {
-  if (isConnected.value || !props.isRunning) {
+  if (isUnmounted || isConnected.value || !props.isRunning) {
     return
   }
   if (wsUrl.value) {
+    connectionStatus.value = 'CONNECTING'
     loading.value = true
     error.value = ''
-    open()
+    rawOpen()
   }
 }
 
@@ -543,7 +573,8 @@ const disconnect = () => {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
-  close()
+  connectionStatus.value = 'CLOSED'
+  rawClose()
   detailStats.value = null
   prevStats.value = null
   prevTime.value = 0
@@ -696,6 +727,7 @@ onBeforeMount(() => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   disconnect()
 })
 </script>

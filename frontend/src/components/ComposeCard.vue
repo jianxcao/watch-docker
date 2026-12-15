@@ -172,7 +172,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { useSettingStore } from '@/store/setting'
@@ -233,10 +233,24 @@ const operationTextMap: Record<string, string> = {
 
 const operationText = computed(() => operationTextMap[operationState.value.type] ?? '')
 
+let pullingProjectName = ''
+
 // 当 pull 弹窗关闭时清除 pulling 状态
 watch(showPullLogs, (newVal) => {
-  if (!newVal && operationState.value.type === 'pulling') {
-    composeStore.clearOperationState(props.project.name)
+  if (!newVal && pullingProjectName) {
+    if (composeStore.getOperationState(pullingProjectName).type === 'pulling') {
+      composeStore.clearOperationState(pullingProjectName)
+    }
+    pullingProjectName = ''
+  }
+})
+
+onBeforeUnmount(() => {
+  if (pullingProjectName) {
+    if (composeStore.getOperationState(pullingProjectName).type === 'pulling') {
+      composeStore.clearOperationState(pullingProjectName)
+    }
+    pullingProjectName = ''
   }
 })
 
@@ -283,6 +297,7 @@ const handleMenuSelect = (key: string) => {
       showCreateLogs.value = true
     },
     onPull: (project) => {
+      pullingProjectName = project.name
       composeStore.setOperationState(project.name, { type: 'pulling' })
       showPullLogs.value = true
     },

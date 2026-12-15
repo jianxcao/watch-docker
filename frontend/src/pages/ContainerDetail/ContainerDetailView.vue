@@ -199,7 +199,6 @@ import {
   canNavigateBackInApp,
   parseContainerListQuery,
 } from '@/pages/listQuery'
-import statsEmitter from '@/evt/containerStats'
 import { createContainerDetailController } from './containerDetailController'
 
 // 导入 Tab 组件
@@ -225,13 +224,13 @@ const containerId = computed(() => route.params.id as string)
 const activeTab = defineModel<string>('activeTab', { default: 'overview' })
 const {
   containerDetail,
-  containerStats,
   loading,
   isCurrentContainerDetail,
   canOperateMenu,
   containerName,
   loadContainerDetail,
   resolveActionContainer,
+  dispose,
 } = createContainerDetailController({
   getContainerId: () => containerId.value,
   fetchContainerDetail: (id) => containerStore.getContainerDetail(id),
@@ -322,14 +321,6 @@ const logsSocketUrl = computed(() => {
   const base = `${protocol}//${host}/api/v1/containers/logs/${encodeURIComponent(containerId.value)}/ws?projectName=${encodeURIComponent(containerName.value)}`
   return token ? `${base}&token=${encodeURIComponent(token)}` : base
 })
-
-// 处理统计数据更新
-const handleStatsUpdate = (containers: any[]) => {
-  const container = containers.find((c) => c.id === containerId.value)
-  if (container && container.stats) {
-    containerStats.value = container.stats
-  }
-}
 
 // 操作菜单处理
 const handleMenuSelect = async (key: string) => {
@@ -433,15 +424,13 @@ const handleVolumeClick = (volumeName: string) => {
 }
 
 // 初始化
-onMounted(async () => {
-  await loadContainerDetail()
-  // 订阅统计数据
-  statsEmitter.on('containers', handleStatsUpdate)
+onMounted(() => {
+  void loadContainerDetail()
 })
 
 // 清理
 onUnmounted(() => {
-  statsEmitter.off('containers', handleStatsUpdate)
+  dispose()
 })
 </script>
 

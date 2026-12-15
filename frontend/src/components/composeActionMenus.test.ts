@@ -87,7 +87,7 @@ describe('composeActionMenus managedConfig capability gating', () => {
     expect(cardPull?.props).toMatchObject({ title: UNMANAGED_COMPOSE_TOOLTIP })
     expect(cardLogs?.disabled).toBeUndefined()
     expect(cardStart?.disabled).toBe(false)
-    expect(cardDelete?.disabled).toBeUndefined()
+    expect(cardDelete?.disabled).toBe(false)
 
     const openedConnections: string[] = []
     const onStart = vi.fn()
@@ -171,5 +171,46 @@ describe('composeActionMenus managedConfig capability gating', () => {
     expect(detailUnsupported).toHaveBeenCalledTimes(2)
     expect(await dispatchComposeDetailAction('stop', runningExternal, detailHandlers)).toBe(true)
     expect(detailStop).toHaveBeenCalledWith(runningExternal)
+  })
+
+  it('disables delete action while operating and labels created_stack as 删除应用', () => {
+    const createdStack: ComposeProject = {
+      name: 'stack-init',
+      status: 'created_stack',
+      composeFile: '/apps/stack-init/compose.yaml',
+      managedConfig: true,
+      runningCount: 0,
+      exitedCount: 0,
+      createdCount: 0,
+    }
+    const draftProject: ComposeProject = {
+      ...createdStack,
+      name: 'stack-draft',
+      status: 'draft',
+    }
+
+    const operatingCard = buildComposeCardActionState(createdStack, true)
+    const operatingDelete = operatingCard.dropdownOptions.find((o) => o.key === 'delete')
+    expect(operatingDelete?.disabled).toBe(true)
+    expect(operatingDelete?.label).toBe('删除应用')
+
+    const draftCard = buildComposeCardActionState(draftProject, false)
+    const draftDelete = draftCard.dropdownOptions.find((o) => o.key === 'delete')
+    expect(draftDelete?.disabled).toBe(false)
+    expect(draftDelete?.label).toBe('删除配置')
+
+    const detailCreatedStack = buildComposeDetailDropdownOptions({
+      project: createdStack,
+      canDeploy: true,
+      errorColor: '#ff4d4f',
+    })
+    expect(detailCreatedStack.find((o) => o.key === 'delete')?.label).toBe('删除应用')
+
+    const detailDraft = buildComposeDetailDropdownOptions({
+      project: draftProject,
+      canDeploy: true,
+      errorColor: '#ff4d4f',
+    })
+    expect(detailDraft.find((o) => o.key === 'delete')?.label).toBe('删除配置')
   })
 })

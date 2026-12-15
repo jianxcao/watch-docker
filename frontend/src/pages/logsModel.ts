@@ -475,18 +475,18 @@ export function applyIncomingLogBatch(
   if (options.isPaused) {
     if (options.resetBatch) {
       return {
-        logs: [...state.logs],
+        logs: state.logs as NormalizedLogEntry[],
         pendingLogs: appendLogEntries([], incoming, maxSize),
         pendingReplaceOnResume: true,
-        expandedIds: new Set(state.expandedIds),
+        expandedIds: state.expandedIds as Set<number>,
         replacedVisible: false,
       }
     }
     return {
-      logs: [...state.logs],
+      logs: state.logs as NormalizedLogEntry[],
       pendingLogs: appendLogEntries(state.pendingLogs, incoming, maxSize),
       pendingReplaceOnResume: state.pendingReplaceOnResume,
-      expandedIds: new Set(state.expandedIds),
+      expandedIds: state.expandedIds as Set<number>,
       replacedVisible: false,
     }
   }

@@ -16,6 +16,22 @@ export const validateEntryName = (rawName: string, typeName: string): string | n
   return null
 }
 
+export const extractErrorMessage = (err: unknown, fallback: string): string => {
+  if (err instanceof Error && err.message) {
+    return err.message
+  }
+  if (err && typeof err === 'object') {
+    const record = err as { message?: unknown; msg?: unknown }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message
+    }
+    if (typeof record.msg === 'string' && record.msg.trim()) {
+      return record.msg
+    }
+  }
+  return fallback
+}
+
 /**
  * 文件/文件夹创建和重命名功能
  */
@@ -86,7 +102,7 @@ export function useFileActions(containerId: MaybeRefOrGetter<string>) {
         message.error(res.msg || '创建失败')
         return false
       } catch (err) {
-        message.error(err instanceof Error ? err.message : '创建失败')
+        message.error(extractErrorMessage(err, '创建失败'))
         return false
       }
     }
@@ -175,7 +191,7 @@ export function useFileActions(containerId: MaybeRefOrGetter<string>) {
         message.error(res.msg || '重命名失败')
         return false
       } catch (err) {
-        message.error(err instanceof Error ? err.message : '重命名失败')
+        message.error(extractErrorMessage(err, '重命名失败'))
         return false
       }
     }

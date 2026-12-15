@@ -14,6 +14,8 @@ export function createContainerDetailController(deps: ContainerDetailControllerD
   const loading = ref(false)
   let requestSeq = 0
 
+  let disposed = false
+
   const isCurrentContainerDetail = computed(() => {
     const currentId = deps.getContainerId()
     return Boolean(
@@ -36,6 +38,9 @@ export function createContainerDetailController(deps: ContainerDetailControllerD
   })
 
   const loadContainerDetail = async () => {
+    if (disposed) {
+      return
+    }
     const reqId = deps.getContainerId()
     if (!reqId) {
       ++requestSeq
@@ -54,7 +59,7 @@ export function createContainerDetailController(deps: ContainerDetailControllerD
     }
     loading.value = true
 
-    const isCurrentRequest = () => reqSeq === requestSeq && deps.getContainerId() === reqId
+    const isCurrentRequest = () => !disposed && reqSeq === requestSeq && deps.getContainerId() === reqId
 
     try {
       const detail = await deps.fetchContainerDetail(reqId)
@@ -75,6 +80,11 @@ export function createContainerDetailController(deps: ContainerDetailControllerD
         loading.value = false
       }
     }
+  }
+
+  const dispose = () => {
+    disposed = true
+    ++requestSeq
   }
 
   const resolveActionContainer = (
@@ -111,5 +121,6 @@ export function createContainerDetailController(deps: ContainerDetailControllerD
     containerName,
     loadContainerDetail,
     resolveActionContainer,
+    dispose,
   }
 }

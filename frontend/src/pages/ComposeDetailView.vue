@@ -258,17 +258,27 @@ const yamlEditorContainerRef = ref<HTMLElement | null>(null)
 const createProgressRef = ref<InstanceType<typeof ComposeCreateProgress>>()
 const showPullLogs = ref(false)
 
+let initRequestSeq = 0
+let isUnmounted = false
+
 // 加载项目数据
-const loadProjectData = async () => {
+const loadProjectData = async (seq?: number) => {
   if (settingStore.systemInfo?.isComposeEnabled === false) {
     return
   }
+  const activeSeq = seq ?? ++initRequestSeq
   try {
     // 加载项目列表
     await composeStore.fetchProjects(true)
+    if (isUnmounted || activeSeq !== initRequestSeq) {
+      return
+    }
 
     // 加载容器列表
     await containerStore.fetchContainers(true, false)
+    if (isUnmounted || activeSeq !== initRequestSeq) {
+      return
+    }
 
     // 检查项目是否存在
     if (!currentProject.value) {
@@ -276,19 +286,27 @@ const loadProjectData = async () => {
       return
     }
   } catch (error) {
+    if (isUnmounted || activeSeq !== initRequestSeq) {
+      return
+    }
     console.error('加载项目数据失败:', error)
     message.error('加载项目数据失败')
   }
 }
 
 const Init = async () => {
+  const seq = ++initRequestSeq
   loading.value = true
   try {
-    await loadProjectData()
+    await loadProjectData(seq)
   } catch (error) {
-    console.error('初始化失败:', error)
+    if (!isUnmounted && seq === initRequestSeq) {
+      console.error('初始化失败:', error)
+    }
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === initRequestSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -363,8 +381,11 @@ const handleMenuSelect = async (key: string) => {
     },
     onDelete: async (project) => {
       const deleted = await handleComposeDelete(project)
-      if (deleted) {
-        handleBack()
+      if (deleted && !isUnmounted && projectName.value === project.name) {
+        void router.replace({
+          name: 'compose',
+          query: buildComposeListQuery({}, parseComposeListQuery(route.query)),
+        })
       }
     },
     onPull: () => {
@@ -519,17 +540,24 @@ watch(
   () => route.params.projectName,
   async (newName) => {
     if (newName && typeof newName === 'string') {
+      if (deployRefreshTimer) {
+        clearTimeout(deployRefreshTimer)
+        deployRefreshTimer = null
+      }
+      createProgressRef.value?.reset()
       await switchProject(newName)
     }
   },
 )
 
 // 初始化
-onMounted(async () => {
-  Init()
+onMounted(() => {
+  void Init()
 })
 
 onUnmounted(() => {
+  isUnmounted = true
+  ++initRequestSeq
   cancelDeployConfirmation()
   if (deployRefreshTimer) {
     clearTimeout(deployRefreshTimer)

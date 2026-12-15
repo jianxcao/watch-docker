@@ -866,8 +866,11 @@ async function copyText(text: string, successMsg: string) {
       textarea.style.opacity = '0'
       document.body.appendChild(textarea)
       textarea.select()
-      document.execCommand('copy')
+      const copied = document.execCommand('copy')
       document.body.removeChild(textarea)
+      if (!copied) {
+        throw new Error('execCommand copy failed')
+      }
     }
     message.success(successMsg)
     return true
@@ -955,7 +958,9 @@ const connectEventSource = () => {
     : '/api/v1/logs'
   streamStatus.value = logs.value.length > 0 ? 'reconnecting' : 'connecting'
   connectionError.value = ''
-  followTail.value = true
+  if (!isPaused.value) {
+    followTail.value = true
+  }
   unreadWhileScrolled.value = 0
 
   const es = new EventSource(url)
@@ -967,7 +972,7 @@ const connectEventSource = () => {
     }
     streamStatus.value = 'connected'
     connectionError.value = ''
-    resetOnNextBatch = logs.value.length > 0
+    resetOnNextBatch = logs.value.length > 0 || pendingLogs.value.length > 0
   }
 
   es.onmessage = (e) => {
@@ -1001,14 +1006,15 @@ const connectEventSource = () => {
         },
       )
 
-      logs.value = next.logs
       pendingLogs.value = next.pendingLogs
       pendingReplaceOnResume = next.pendingReplaceOnResume
-      expandedIds.value = next.expandedIds
 
       if (isPaused.value) {
         return
       }
+
+      logs.value = next.logs
+      expandedIds.value = next.expandedIds
 
       if (shouldScroll) {
         void scrollToBottom()

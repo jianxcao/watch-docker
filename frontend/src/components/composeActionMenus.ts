@@ -112,8 +112,7 @@ export function buildComposeCardActionState(
     },
   )
 
-  const deleteLabel =
-    project.status === 'draft' || project.status === 'created_stack' ? '删除配置' : '删除应用'
+  const deleteLabel = project.status === 'draft' ? '删除配置' : '删除应用'
   options.push(
     {
       type: 'divider',
@@ -122,6 +121,7 @@ export function buildComposeCardActionState(
     {
       label: deleteLabel,
       key: 'delete',
+      disabled: isOperating,
       icon: renderIcon(TrashOutline),
       props: {
         style: 'color: #ff4d4f',
@@ -243,7 +243,7 @@ export function buildComposeDetailDropdownOptions(params: {
   )
 
   if (status !== 'unknown') {
-    const label = status === 'draft' || status === 'created_stack' ? '删除配置' : '删除应用'
+    const label = status === 'draft' ? '删除配置' : '删除应用'
     options.push(
       {
         type: 'divider',

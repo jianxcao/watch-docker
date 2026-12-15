@@ -222,4 +222,22 @@ describe('logsModel', () => {
     expect([...afterRoll.expandedIds]).toEqual([2])
     expect([...pruneExpandedIds(new Set([99, 2]), afterRoll.logs)]).toEqual([2])
   })
+
+  it('preserves visible logs and expandedIds references while paused to avoid redundant re-renders', () => {
+    const visible = [normalizeLogEntry({ level: 'INFO', time: 1764296227000, msg: 'keep' }, 1)]
+    const expanded = new Set<number>([1])
+    const paused = applyIncomingLogBatch(
+      {
+        logs: visible,
+        pendingLogs: [],
+        pendingReplaceOnResume: false,
+        expandedIds: expanded,
+      },
+      [normalizeLogEntry({ level: 'WARN', time: 1764296228000, msg: 'buffered' }, 2)],
+      { isPaused: true, resetBatch: false, maxSize: 10 },
+    )
+    expect(paused.logs).toBe(visible)
+    expect(paused.expandedIds).toBe(expanded)
+    expect(paused.pendingLogs.map((e) => e.id)).toEqual([2])
+  })
 })

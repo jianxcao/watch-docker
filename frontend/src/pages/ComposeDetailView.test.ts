@@ -363,4 +363,37 @@ describe('ComposeDetailView YAML project switching & deploy race protection', ()
     expect(openConfirmDialog).not.toHaveBeenCalled()
     expect(startDeployProgress).not.toHaveBeenCalled()
   })
+
+  it('marks only deployed snapshot yaml as saved and resets deploy state on project switch', async () => {
+    const { controller, pendingYamlCalls, openedDialogs } = setupTestHarness()
+    controller.activeTab.value = 'yaml'
+
+    const loadPromise = controller.loadYamlContent()
+    pendingYamlCalls[0].deferred.resolve(yamlA)
+    await loadPromise
+
+    const editedV1 = yamlA + '\n# deployed edit\n'
+    controller.yamlContent.value = editedV1
+    controller.handleYamlChange()
+    controller.handleDeploy()
+    await openedDialogs[0].onConfirm()
+    expect(controller.deployLoading.value).toBe(true)
+    expect(controller.showProgress.value).toBe(true)
+
+    // 部署期间用户继续修改 YAML，部署完成后应仍保持 isYamlModified=true
+    const editedV2 = editedV1 + '# unsaved follow-up\n'
+    controller.yamlContent.value = editedV2
+    controller.handleYamlChange()
+    controller.handleDeploySuccess()
+    expect(controller.originalYamlContent.value).toBe(editedV1)
+    expect(controller.isYamlModified.value).toBe(true)
+
+    // 切换项目后应立即重置 deployLoading 与 showProgress
+    const switchPromise = controller.switchProject(projectB.name)
+    expect(controller.deployLoading.value).toBe(false)
+    expect(controller.showProgress.value).toBe(false)
+    await Promise.resolve()
+    pendingYamlCalls[1].deferred.resolve(yamlB)
+    await switchPromise
+  })
 })

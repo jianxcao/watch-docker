@@ -259,6 +259,8 @@ export function createComposeDetailYamlController(deps: ComposeDetailYamlDeps) {
 
     loadedYamlTarget.value = null
     deploySnapshot.value = null
+    deployLoading.value = false
+    showProgress.value = false
     yamlContent.value = ''
     originalYamlContent.value = ''
     yamlValidationMessage.value = ''
@@ -286,7 +288,7 @@ export function createComposeDetailYamlController(deps: ComposeDetailYamlDeps) {
       loaded.projectName === snap.projectName &&
       loaded.composeFile === snap.composeFile
     ) {
-      originalYamlContent.value = yamlContent.value
+      originalYamlContent.value = snap.yamlContent
     }
   }
 

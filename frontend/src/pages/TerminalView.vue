@@ -187,21 +187,30 @@ const ensureShellOptions = async () => {
   await shellOptionsRequest
 }
 
-const openTerminalConnection = async () => {
+let connectSeq = 0
+let cancelPendingReconnectDelay: (() => void) | null = null
+
+const openTerminalConnection = async (seq?: number) => {
+  const activeSeq = seq ?? ++connectSeq
   if (settingStore.systemInfo?.isOpenDockerShell === false) {
-    connecting.value = false
-    connectionError.value = '系统未开启终端功能'
+    if (activeSeq === connectSeq) {
+      connecting.value = false
+      connectionError.value = '系统未开启终端功能'
+    }
     return
   }
   connecting.value = true
   connectionError.value = ''
   try {
     await ensureShellOptions()
-    if (isUnmounted) {
+    if (isUnmounted || activeSeq !== connectSeq) {
       return
     }
     openWs()
   } catch (error: any) {
+    if (activeSeq !== connectSeq) {
+      return
+    }
     connecting.value = false
     if (!isUnmounted) {
       connectionError.value = error.message || '无法读取 Shell 配置'
@@ -309,6 +318,7 @@ const reconnect = async (force: boolean | Event = false) => {
   if (connecting.value && !isForce) {
     return
   }
+  const activeSeq = ++connectSeq
   connecting.value = true
   connectionError.value = ''
 
@@ -326,20 +336,33 @@ const reconnect = async (force: boolean | Event = false) => {
     terminal.value.writeln('')
   }
 
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
+  if (cancelPendingReconnectDelay) {
+    cancelPendingReconnectDelay()
+    cancelPendingReconnectDelay = null
   }
   await new Promise<void>((resolve) => {
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null
+    let settled = false
+    const finish = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (cancelPendingReconnectDelay === finish) {
+        cancelPendingReconnectDelay = null
+      }
       resolve()
-    }, 100)
+    }
+    cancelPendingReconnectDelay = finish
+    reconnectTimer = setTimeout(finish, 100)
   })
-  if (isUnmounted) {
+  if (isUnmounted || activeSeq !== connectSeq) {
     return
   }
-  await openTerminalConnection()
+  await openTerminalConnection(activeSeq)
 }
 
 const handleShellChange = (shell: string) => {
@@ -388,6 +411,11 @@ onMounted(() => {
 // 组件卸载时清理
 onUnmounted(() => {
   isUnmounted = true
+  ++connectSeq
+  if (cancelPendingReconnectDelay) {
+    cancelPendingReconnectDelay()
+    cancelPendingReconnectDelay = null
+  }
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer)
     reconnectTimer = null

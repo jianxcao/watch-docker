@@ -86,7 +86,8 @@ export function createComposeCreateProgressProtocol(handlers: ComposeCreateProgr
     if (seq !== sessionToken) {
       return
     }
-    if (handlers.getStatus() === 'creating') {
+    const currentStatus = handlers.getStatus()
+    if (currentStatus === 'creating' || currentStatus === 'connecting') {
       handlers.onStatusChange('error')
       handlers.onAppendLine('\x1b[31m✗ 连接异常断开\x1b[0m\r\n')
       handlers.onError('连接异常断开')

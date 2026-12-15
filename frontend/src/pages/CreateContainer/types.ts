@@ -60,6 +60,7 @@ export interface VolumeItem {
   source: string
   target: string
   readonly: boolean
+  extraOptions?: string[]
 }
 
 /**
