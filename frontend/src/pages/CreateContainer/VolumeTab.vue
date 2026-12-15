@@ -12,7 +12,7 @@
                   v-model:value="volume.source"
                   placeholder="源路径或卷名"
                   size="small"
-                  @blur="updateVolumes"
+                  @update:value="updateVolumes"
                 />
               </div>
               <div class="volume-separator">
@@ -24,7 +24,7 @@
                   v-model:value="volume.target"
                   placeholder="容器路径"
                   size="small"
-                  @blur="updateVolumes"
+                  @update:value="updateVolumes"
                 />
               </div>
               <div class="volume-options">
@@ -66,6 +66,7 @@
             type="textarea"
             placeholder="/host/path:/container/path&#10;volume_name:/container/path:ro"
             :rows="6"
+            @update:value="handleVolumeTextInput"
             @blur="handleVolumeTextChange"
           />
         </div>
@@ -101,42 +102,110 @@ const removeVolume = (index: number) => {
   updateVolumes()
 }
 
+const KNOWN_BIND_OPTIONS = new Set([
+  'ro',
+  'rw',
+  'z',
+  'Z',
+  'rprivate',
+  'private',
+  'rshared',
+  'shared',
+  'rslave',
+  'slave',
+  'nocopy',
+  'cached',
+  'delegated',
+  'consistent',
+])
+
+const isBindOptionsSegment = (segment: string): boolean => {
+  const trimmed = segment.trim()
+  if (!trimmed || trimmed.startsWith('/')) {
+    return false
+  }
+  const tokens = trimmed
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean)
+  return tokens.length > 0 && tokens.every((t) => KNOWN_BIND_OPTIONS.has(t))
+}
+
+const formatBindLine = (item: VolumeItem): string => {
+  const opts: string[] = []
+  if (item.readonly) {
+    opts.push('ro')
+  }
+  if (item.extraOptions?.length) {
+    opts.push(...item.extraOptions)
+  }
+  const suffix = opts.length > 0 ? `:${opts.join(',')}` : ''
+  return `${item.source.trim()}:${item.target.trim()}${suffix}`
+}
+
 const updateVolumes = () => {
   const newBinds = formValue.value.volumeList
     .filter((item) => item.source.trim() && item.target.trim())
-    .map((item) => {
-      let bind = `${item.source}:${item.target}`
-      if (item.readonly) {
-        bind += ':ro'
-      }
-      return bind
-    })
+    .map(formatBindLine)
 
   formValue.value.binds = newBinds
   formValue.value.volumeText = newBinds.join('\n')
 }
 
-const handleVolumeTextChange = () => {
-  const lines = formValue.value.volumeText.split('\n').filter((line) => line.trim())
+const parseVolumeText = (text: string) => {
+  const lines = text.split('\n').filter((line) => line.trim())
   const newBinds: string[] = []
   const newVolumeList: VolumeItem[] = []
 
   lines.forEach((line) => {
     const trimmedLine = line.trim()
-    if (trimmedLine && trimmedLine.includes(':')) {
-      newBinds.push(trimmedLine)
-      const parts = trimmedLine.split(':')
-      newVolumeList.push({
-        source: parts[0] || '',
-        target: parts[1] || '',
-        readonly: parts[2] === 'ro',
-      })
+    if (!trimmedLine || !trimmedLine.includes(':')) {
+      return
+    }
+    const parts = trimmedLine.split(':')
+    const lastPart = parts[parts.length - 1]
+    let readonly = false
+    let extraOptions: string[] = []
+    let source = ''
+    let target = ''
+
+    if (parts.length >= 3 && isBindOptionsSegment(lastPart)) {
+      const tokens = lastPart
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+      readonly = tokens.includes('ro')
+      extraOptions = tokens.filter((t) => t !== 'ro' && t !== 'rw')
+      target = parts[parts.length - 2].trim()
+      source = parts.slice(0, -2).join(':').trim()
+    } else if (parts.length >= 2) {
+      target = parts[parts.length - 1].trim()
+      source = parts.slice(0, -1).join(':').trim()
+    }
+
+    if (source && target) {
+      const item: VolumeItem = {
+        source,
+        target,
+        readonly,
+        ...(extraOptions.length > 0 ? { extraOptions } : {}),
+      }
+      newVolumeList.push(item)
+      newBinds.push(formatBindLine(item))
     }
   })
 
   formValue.value.volumeList = newVolumeList
   formValue.value.binds = newBinds
-  formValue.value.volumeText = newBinds.join('\n')
+}
+
+const handleVolumeTextInput = (val: string) => {
+  parseVolumeText(val)
+}
+
+const handleVolumeTextChange = () => {
+  parseVolumeText(formValue.value.volumeText)
+  formValue.value.volumeText = formValue.value.binds.join('\n')
 }
 
 const validate = () => formRef.value?.validate()

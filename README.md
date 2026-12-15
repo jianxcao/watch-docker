@@ -346,6 +346,8 @@ services:
     restart: unless-stopped
 ```
 
+> 💡 **提示**：若在环境变量中传递 `COMPOSE_ENV_FILES`（例如 `COMPOSE_ENV_FILES=../.env.global,.env`），请确保 `.env.global` 等外部环境文件所在目录已按与宿主机一致的路径挂载进容器（或直接置于已挂载的 `APP_PATH` 目录内，如 `/volume1/docker/.env.global`），以便容器内执行 `docker compose up` 时能够读取到该文件。
+
 **2. 启动服务：**
 
 ```bash
@@ -395,7 +397,7 @@ docker run -d \
 | `USER_NAME`                 | `admin`         | 登录用户名                                            |
 | `USER_PASSWORD`             | `admin`         | 登录密码                                              |
 | `TZ`                        | `Asia/Shanghai` | 时区设置                                              |
-| `PORT`                      | `8088`          | 服务端口                                              |
+| `PORT`                      | `8080`          | 服务端口                                              |
 | `IS_OPEN_DOCKER_SHELL`      | `false`         | 是否开启 Shell 终端功能（⚠️ 高风险）                  |
 | `TERMINAL_TARGET`           | `local`         | 终端目标：`local`（当前环境）或 `host`（Linux 宿主机） |
 | `IS_SECONDARY_VERIFICATION` | `false`         | 是否开启二次验证（OTP/WebAuthn）                      |
