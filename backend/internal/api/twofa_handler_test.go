@@ -358,3 +358,117 @@ func TestSetupTwoFATestServerRestoresOriginalEnvCfg(t *testing.T) {
 		t.Fatalf("expected *conf.EnvCfg snapshot restored after subtest cleanup: got %+v, want %+v", *conf.EnvCfg, snapshot)
 	}
 }
+
+func TestTwoFAUppercaseUsernameSurvivesRestartAndOTPReplayProtected(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+
+	origEnv := conf.EnvCfg
+	testEnv := *origEnv
+	conf.EnvCfg = &testEnv
+	t.Cleanup(func() { conf.EnvCfg = origEnv })
+	origCfg := config.Get()
+	t.Cleanup(func() {
+		if origCfg != nil {
+			config.SetGlobal(origCfg)
+		}
+	})
+	t.Setenv("JWT_SECRET", "0123456789abcdef0123456789abcdef")
+
+	cfgFile := filepath.Join(dir, "config.yaml")
+	conf.EnvCfg.CONFIG_PATH = dir
+	conf.EnvCfg.CONFIG_FILE = "config.yaml"
+	conf.EnvCfg.USER_NAME = "AdminUser"
+	conf.EnvCfg.USER_PASSWORD = "secret-password"
+	conf.EnvCfg.IS_SECONDARY_VERIFICATION = true
+
+	if _, err := config.Load(cfgFile); err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	s := &Server{logger: zap.NewNop()}
+	r := gin.New()
+	g := r.Group("/api/v1/2fa")
+	g.Use(auth.TempTokenMiddleware())
+	{
+		g.POST("/setup/otp/init", s.handleOTPSetupInit())
+		g.POST("/setup/otp/verify", s.handleOTPSetupVerify())
+		g.POST("/verify/otp", s.handleVerifyOTP())
+	}
+
+	tempTok1, err := auth.GenerateTempToken("AdminUser")
+	if err != nil {
+		t.Fatalf("generate temp token: %v", err)
+	}
+	initRec := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/setup/otp/init", tempTok1, nil)
+	var initBody struct {
+		Code int `json:"code"`
+		Data struct {
+			Secret string `json:"secret"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initBody); err != nil || initBody.Code != 0 || initBody.Data.Secret == "" {
+		t.Fatalf("otp init failed: %s", initRec.Body.String())
+	}
+
+	// 验证错误验证码不会覆盖并发新 init 的 secret
+	initRec2 := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/setup/otp/init", tempTok1, nil)
+	var initBody2 struct {
+		Code int `json:"code"`
+		Data struct {
+			Secret string `json:"secret"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(initRec2.Body.Bytes(), &initBody2); err != nil || initBody2.Code != 0 || initBody2.Data.Secret == "" {
+		t.Fatalf("second otp init failed: %s", initRec2.Body.String())
+	}
+	// 用旧 secret 失败后不应覆盖新 secret
+	staleVerify := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/setup/otp/verify", tempTok1, map[string]string{
+		"secret": initBody.Data.Secret,
+		"code":   "000000",
+	})
+	var staleRes BaseRes
+	_ = json.Unmarshal(staleVerify.Body.Bytes(), &staleRes)
+	if staleRes.Code != CodeBadRequest {
+		t.Fatalf("expected stale secret rejected, got %+v", staleRes)
+	}
+
+	// 用最新 secret 正常绑定
+	code, err := totp.GenerateCode(initBody2.Data.Secret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("generate totp code: %v", err)
+	}
+	okVerify := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/setup/otp/verify", tempTok1, map[string]string{
+		"secret": initBody2.Data.Secret,
+		"code":   code,
+	})
+	var okRes BaseRes
+	if err := json.Unmarshal(okVerify.Body.Bytes(), &okRes); err != nil || okRes.Code != 0 {
+		t.Fatalf("otp setup verify failed: %s", okVerify.Body.String())
+	}
+
+	// 模拟服务重启通过 Viper 重新加载 YAML（Viper 会小写化 map key）
+	if _, err := config.Load(cfgFile); err != nil {
+		t.Fatalf("reload config after restart: %v", err)
+	}
+
+	// 重启后新签发 tempToken 必须识别到 AdminUser 已绑定 2FA，禁止重绑
+	tempTok2, err := auth.GenerateTempToken("AdminUser")
+	if err != nil {
+		t.Fatalf("generate temp token 2: %v", err)
+	}
+	rebindRec := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/setup/otp/init", tempTok2, nil)
+	if rebindRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 blocking rebind for AdminUser after restart, got %d body=%s", rebindRec.Code, rebindRec.Body.String())
+	}
+
+	// 刚用于绑定的同时间步 TOTP 码不能在同一窗口被重放登录
+	replayRec := doTwoFARequest(r, http.MethodPost, "/api/v1/2fa/verify/otp", tempTok2, map[string]string{
+		"code": code,
+	})
+	var replayRes BaseRes
+	_ = json.Unmarshal(replayRec.Body.Bytes(), &replayRes)
+	if replayRes.Code == 0 {
+		t.Fatalf("expected same-timestep TOTP replay to be rejected, got success: %s", replayRec.Body.String())
+	}
+}

@@ -261,12 +261,14 @@ func (s *Server) handleShellWebSocket() gin.HandlerFunc {
 				switch messageType {
 				case websocket.TextMessage:
 					var msg TerminalMessage
-					if err := json.Unmarshal(message, &msg); err == nil && msg.Type == "resize" && msg.Rows > 0 && msg.Cols > 0 {
-						if resizeErr := pty.Setsize(ptmx, &pty.Winsize{
-							Rows: msg.Rows,
-							Cols: msg.Cols,
-						}); resizeErr != nil {
-							logger.Logger.Warn("Failed to resize PTY", zap.Error(resizeErr))
+					if err := json.Unmarshal(message, &msg); err == nil && msg.Type == "resize" {
+						if msg.Rows > 0 && msg.Cols > 0 {
+							if resizeErr := pty.Setsize(ptmx, &pty.Winsize{
+								Rows: msg.Rows,
+								Cols: msg.Cols,
+							}); resizeErr != nil {
+								logger.Logger.Warn("Failed to resize PTY", zap.Error(resizeErr))
+							}
 						}
 						continue
 					} else if err == nil && msg.Type == "input" {

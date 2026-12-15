@@ -104,21 +104,36 @@ func storeOTPSetupSecret(username, secret string) {
 	twofaSessionsMu.Unlock()
 }
 
-func consumeOTPSetupSecret(username, secret string) bool {
+// verifyAndConsumeOTPSetupSecret 在不刷新过期时间、不覆盖并发新会话的前提下校验并消费 OTP 初始化会话。
+func verifyAndConsumeOTPSetupSecret(username, secret string, validateFn func() bool) (sessionValid bool, codeValid bool) {
 	now := time.Now()
 	twofaSessionsMu.Lock()
-	defer twofaSessionsMu.Unlock()
-
 	entry, ok := otpSetupSessions[username]
-	if !ok {
-		// 若直接传入未初始化过的密钥，仅允许在服务端已有匹配会话时通过
-		return false
+	if !ok || now.After(entry.ExpiresAt) || entry.Secret != secret {
+		if ok && now.After(entry.ExpiresAt) {
+			delete(otpSetupSessions, username)
+		}
+		twofaSessionsMu.Unlock()
+		return false, false
 	}
-	if now.After(entry.ExpiresAt) || entry.Secret != secret {
-		return false
+	twofaSessionsMu.Unlock()
+
+	if !validateFn() {
+		return true, false
+	}
+
+	now = time.Now()
+	twofaSessionsMu.Lock()
+	defer twofaSessionsMu.Unlock()
+	entry, ok = otpSetupSessions[username]
+	if !ok || now.After(entry.ExpiresAt) || entry.Secret != secret {
+		if ok && now.After(entry.ExpiresAt) {
+			delete(otpSetupSessions, username)
+		}
+		return false, false
 	}
 	delete(otpSetupSessions, username)
-	return true
+	return true, true
 }
 
 func extractHostNameOnly(host string) string {
@@ -139,7 +154,7 @@ func extractHostNameOnly(host string) string {
 func extractValidatedRPIDAndOrigin(c *gin.Context) (rpid string, origin string, ok bool) {
 	originHdr := strings.TrimSpace(c.GetHeader("Origin"))
 	host := auth.EffectiveRequestHost(c.Request)
-	reqHostOnly := extractHostNameOnly(host)
+	reqHostOnly := strings.ToLower(extractHostNameOnly(host))
 	allowedDomains := strings.TrimSpace(conf.EnvCfg.TWOFA_ALLOWED_DOMAINS)
 
 	if originHdr != "" {
@@ -151,7 +166,7 @@ func extractValidatedRPIDAndOrigin(c *gin.Context) (rpid string, origin string, 
 		if scheme != "http" && scheme != "https" {
 			return reqHostOnly, "", false
 		}
-		originHostOnly := u.Hostname()
+		originHostOnly := strings.ToLower(u.Hostname())
 		normalizedOrigin := scheme + "://" + u.Host
 		if allowedDomains != "" {
 			if auth.MatchAllowedDomain(allowedDomains, u.Host, originHostOnly, scheme) {
@@ -315,23 +330,41 @@ func (s *Server) handleOTPSetupVerify() gin.HandlerFunc {
 			return
 		}
 
+		rateKey := c.ClientIP() + "|" + strings.ToLower(usernameStr)
+		userRateKey := strings.ToLower(usernameStr)
+		limiter := auth.GetOTPRateLimiter()
+		userLimiter := auth.GetOTPUserRateLimiter()
+		if limiter.IsBlocked(rateKey) || userLimiter.IsBlocked(userRateKey) {
+			s.logger.Warn("otp setup verification blocked due to rate limit", zap.String("username", usernameStr), zap.String("ip", c.ClientIP()))
+			c.JSON(http.StatusTooManyRequests, NewErrorResCode(CodeBadRequest, "验证码错误次数过多，请15分钟后再试"))
+			return
+		}
+
 		var req Request
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusOK, NewErrorResCode(CodeBadRequest, "参数错误"))
 			return
 		}
 
-		if !consumeOTPSetupSecret(usernameStr, req.Secret) {
+		sessionValid, codeValid := verifyAndConsumeOTPSetupSecret(usernameStr, req.Secret, func() bool {
+			return twofa.ValidateOTPCode(req.Secret, req.Code)
+		})
+		if !sessionValid {
 			c.JSON(http.StatusOK, NewErrorResCode(CodeBadRequest, "OTP 初始化会话无效或已过期，请重新生成二维码"))
 			return
 		}
-
-		if !twofa.ValidateOTPCode(req.Secret, req.Code) {
-			// 允许重试时保留会话直到过期或成功
-			storeOTPSetupSecret(usernameStr, req.Secret)
-			c.JSON(http.StatusOK, NewErrorResCode(CodeBadRequest, "验证码错误"))
+		if !codeValid {
+			blocked, _ := limiter.RecordFailure(rateKey)
+			userBlocked, _ := userLimiter.RecordFailure(userRateKey)
+			if blocked || userBlocked {
+				c.JSON(http.StatusTooManyRequests, NewErrorResCode(CodeBadRequest, "验证码错误次数过多，请15分钟后再试"))
+			} else {
+				c.JSON(http.StatusOK, NewErrorResCode(CodeBadRequest, "验证码错误"))
+			}
 			return
 		}
+		limiter.RecordSuccess(rateKey)
+		userLimiter.RecordSuccess(userRateKey)
 
 		userConfig := &twofa.UserTwoFAConfig{
 			Method:    twofa.MethodOTP,
@@ -344,6 +377,7 @@ func (s *Server) handleOTPSetupVerify() gin.HandlerFunc {
 			c.JSON(http.StatusOK, NewErrorResCode(CodeInternalError, "保存配置失败"))
 			return
 		}
+		twofa.RecordOTPSetupStep(usernameStr, req.Secret, req.Code)
 
 		isTemp, _ := c.Get("isTempToken")
 		var fullToken string
@@ -384,9 +418,11 @@ func (s *Server) handleVerifyOTP() gin.HandlerFunc {
 		}
 		usernameStr := username.(string)
 
-		rateKey := c.ClientIP() + "|" + usernameStr
+		rateKey := c.ClientIP() + "|" + strings.ToLower(usernameStr)
+		userRateKey := strings.ToLower(usernameStr)
 		limiter := auth.GetOTPRateLimiter()
-		if limiter.IsBlocked(rateKey) {
+		userLimiter := auth.GetOTPUserRateLimiter()
+		if limiter.IsBlocked(rateKey) || userLimiter.IsBlocked(userRateKey) {
 			s.logger.Warn("otp verification blocked due to rate limit", zap.String("username", usernameStr), zap.String("ip", c.ClientIP()))
 			c.JSON(http.StatusTooManyRequests, NewErrorResCode(CodeBadRequest, "验证码错误次数过多，请15分钟后再试"))
 			return
@@ -415,9 +451,10 @@ func (s *Server) handleVerifyOTP() gin.HandlerFunc {
 			return
 		}
 
-		if !twofa.ValidateOTPCode(userConfig.OTPSecret, req.Code) {
+		if !twofa.ValidateAndConsumeOTPCode(usernameStr, userConfig.OTPSecret, req.Code) {
 			blocked, _ := limiter.RecordFailure(rateKey)
-			if blocked {
+			userBlocked, _ := userLimiter.RecordFailure(userRateKey)
+			if blocked || userBlocked {
 				c.JSON(http.StatusTooManyRequests, NewErrorResCode(CodeBadRequest, "验证码错误次数过多，请15分钟后再试"))
 			} else {
 				c.JSON(http.StatusOK, NewErrorResCode(CodeBadRequest, "验证码错误"))
@@ -425,6 +462,7 @@ func (s *Server) handleVerifyOTP() gin.HandlerFunc {
 			return
 		}
 		limiter.RecordSuccess(rateKey)
+		userLimiter.RecordSuccess(userRateKey)
 
 		fullToken, err := upgradeTokenFromContext(c)
 		if err != nil {
@@ -574,25 +612,15 @@ func (s *Server) handleWebAuthnRegisterFinish() gin.HandlerFunc {
 			return
 		}
 
-		userConfig, err := twofa.GetUserConfig(usernameStr)
-		if err != nil {
-			s.logger.Error("get user twofa config failed", zap.Error(err))
-			c.JSON(http.StatusOK, NewErrorResCode(CodeInternalError, "获取配置失败"))
-			return
-		}
-
-		userConfig.Method = twofa.MethodWebAuthn
-		userConfig.WebAuthnCredentials = append(userConfig.WebAuthnCredentials, twofa.WebAuthnCredentialWithRPID{
+		if err := twofa.AppendWebAuthnCredential(usernameStr, twofa.WebAuthnCredentialWithRPID{
 			Credential: *credential,
 			RPID:       rpid,
-		})
-		userConfig.IsSetup = true
-
-		if err := twofa.SaveUserConfig(usernameStr, userConfig); err != nil {
+		}); err != nil {
 			s.logger.Error("save user twofa config failed", zap.Error(err))
 			c.JSON(http.StatusOK, NewErrorResCode(CodeInternalError, "保存配置失败"))
 			return
 		}
+		twofa.ResetOTPReplayState(usernameStr)
 
 		isTemp, _ := c.Get("isTempToken")
 		var fullToken string
@@ -750,11 +778,21 @@ func (s *Server) handleWebAuthnLoginFinish() gin.HandlerFunc {
 			return
 		}
 
-		_, err = webAuthnService.FinishLogin(usernameStr, credentials, sessionData, parsedResponse)
+		credential, err := webAuthnService.FinishLogin(usernameStr, credentials, sessionData, parsedResponse)
 		if err != nil {
 			s.logger.Error("finish webauthn login failed", zap.Error(err))
 			c.JSON(http.StatusOK, NewErrorResCode(CodeInternalError, "验证失败"))
 			return
+		}
+		if credential != nil && credential.Authenticator.CloneWarning {
+			s.logger.Warn("webauthn cloned authenticator detected", zap.String("username", usernameStr), zap.String("rpid", rpid))
+			c.JSON(http.StatusOK, NewErrorResCode(CodeUnauthorized, "检测到异常认证器，请重新注册安全密钥"))
+			return
+		}
+		if credential != nil {
+			if err := twofa.UpdateWebAuthnCredentialSignCount(usernameStr, rpid, credential.ID, credential.Authenticator.SignCount); err != nil {
+				s.logger.Warn("update webauthn sign count failed", zap.Error(err))
+			}
 		}
 
 		fullToken, err := upgradeTokenFromContext(c)
@@ -794,6 +832,7 @@ func (s *Server) handleDisableTwoFA() gin.HandlerFunc {
 			c.JSON(http.StatusOK, NewErrorResCode(CodeInternalError, "保存配置失败"))
 			return
 		}
+		twofa.ResetOTPReplayState(username.(string))
 
 		s.logger.Info("user disabled twofa", zap.String("username", username.(string)))
 		c.JSON(http.StatusOK, NewSuccessRes(gin.H{

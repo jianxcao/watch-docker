@@ -48,6 +48,7 @@ var (
 	loginLimiter   = newRateLimiter(5, 5*time.Minute, 15*time.Minute)
 	loginIPLimiter = newRateLimiter(60, 5*time.Minute, 15*time.Minute)
 	otpLimiter     = newRateLimiter(8, 5*time.Minute, 15*time.Minute)
+	otpUserLimiter = newRateLimiter(20, 5*time.Minute, 15*time.Minute)
 )
 
 func newRateLimiter(maxAttempts int, window, lockout time.Duration) *LoginRateLimiter {
@@ -71,6 +72,10 @@ func GetLoginIPRateLimiter() *LoginRateLimiter {
 
 func GetOTPRateLimiter() *LoginRateLimiter {
 	return otpLimiter
+}
+
+func GetOTPUserRateLimiter() *LoginRateLimiter {
+	return otpUserLimiter
 }
 
 func (l *LoginRateLimiter) IsBlocked(key string) bool {
@@ -392,7 +397,15 @@ func CheckWebSocketOrigin(r *http.Request) bool {
 
 	if strings.EqualFold(originHost, reqHostName) {
 		if !IsAuthEnabled() {
-			return normalizeSchemePort(u.Port(), scheme) == normalizeSchemePort(reqPort, scheme)
+			reqScheme := EffectiveRequestScheme(r)
+			// 禁止明文 HTTP 页面跨协议劫持 HTTPS 服务的 WebSocket
+			if reqScheme == "https" && scheme != "https" {
+				return false
+			}
+			if reqPort != "" {
+				return effectiveSchemePort(u.Port(), scheme) == reqPort
+			}
+			return normalizeSchemePort(u.Port(), scheme) == ""
 		}
 		return true
 	}

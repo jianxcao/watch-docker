@@ -158,3 +158,79 @@ func TestCheckWebSocketOriginRestoresGlobalEnvCfg(t *testing.T) {
 		t.Fatalf("expected conf.EnvCfg fields restored (%#v), got (%#v)", origVal, *conf.EnvCfg)
 	}
 }
+
+func TestCheckWebSocketOriginNoAuthRejectsSchemeDowngrade(t *testing.T) {
+	origPtr := conf.EnvCfg
+	cp := *origPtr
+	conf.EnvCfg = &cp
+	t.Cleanup(func() {
+		conf.EnvCfg = origPtr
+	})
+
+	conf.EnvCfg.USER_NAME = ""
+	conf.EnvCfg.USER_PASSWORD = ""
+	conf.EnvCfg.TWOFA_ALLOWED_DOMAINS = ""
+	conf.EnvCfg.TRUSTED_PROXIES = "127.0.0.1"
+
+	makeReq := func(host, origin, fwdProto string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
+		r.RemoteAddr = "127.0.0.1:41234"
+		r.Host = host
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		if fwdProto != "" {
+			r.Header.Set("X-Forwarded-Proto", fwdProto)
+		}
+		return r
+	}
+
+	if CheckWebSocketOrigin(makeReq("example.com", "http://example.com", "https")) {
+		t.Fatal("expected http Origin to be rejected against https request in no-auth mode")
+	}
+	if CheckWebSocketOrigin(makeReq("example.com", "http://example.com:80", "https")) {
+		t.Fatal("expected http:80 Origin to be rejected against https request in no-auth mode")
+	}
+	if !CheckWebSocketOrigin(makeReq("example.com", "https://example.com", "https")) {
+		t.Fatal("expected matching https Origin to be allowed in no-auth mode")
+	}
+	if !CheckWebSocketOrigin(makeReq("example.com", "https://example.com:443", "https")) {
+		t.Fatal("expected matching https:443 Origin to be allowed in no-auth mode")
+	}
+}
+
+func TestTempTokenSingleUseAndHMACPasswordHash(t *testing.T) {
+	origPtr := conf.EnvCfg
+	cp := *origPtr
+	conf.EnvCfg = &cp
+	t.Cleanup(func() {
+		conf.EnvCfg = origPtr
+	})
+	conf.EnvCfg.USER_NAME = "AdminUser"
+	conf.EnvCfg.USER_PASSWORD = "admin"
+
+	tempTok, err := GenerateTempToken("AdminUser")
+	if err != nil {
+		t.Fatalf("GenerateTempToken failed: %v", err)
+	}
+	// HMAC password hash 不应等于无盐 SHA-256("admin")
+	claims, err := ValidateTempToken(tempTok)
+	if err != nil {
+		t.Fatalf("ValidateTempToken failed: %v", err)
+	}
+	const unsaltedAdminSHA256 = "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918"
+	if claims.PasswordHash == unsaltedAdminSHA256 {
+		t.Fatal("expected PasswordHash to use HMAC instead of unsalted SHA-256")
+	}
+
+	fullTok, err := UpgradeTempToken(tempTok)
+	if err != nil || fullTok == "" {
+		t.Fatalf("first UpgradeTempToken should succeed, got tok=%q err=%v", fullTok, err)
+	}
+	if _, err := UpgradeTempToken(tempTok); err == nil {
+		t.Fatal("expected second UpgradeTempToken on same tempToken to be rejected")
+	}
+	if _, err := ValidateTempToken(tempTok); err == nil {
+		t.Fatal("expected consumed tempToken to fail ValidateTempToken")
+	}
+}

@@ -45,11 +45,14 @@ var (
 	ErrMultipleComposeFiles = errors.New("不支持同时指定多个 composeFile")
 )
 
-// ValidateProjectName 严格校验 Compose 项目名称，禁止路径分隔符、上级引用或以 - 开头
+// ValidateProjectName 严格校验 Compose 项目名称，禁止前后空白、路径分隔符、上级引用或以 - 开头
 func ValidateProjectName(name string) error {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return errors.New("项目名称不能为空")
+	}
+	if name != trimmed {
+		return errors.New("项目名称不能包含前后空白字符")
 	}
 	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") {
 		return errors.New("非法的项目名称")
@@ -465,11 +468,12 @@ func (c *Client) ResolveComposeTarget(ctx context.Context, projectName, composeF
 			projectPath, cleanFile, err := ValidateComposeFilePath(trimmedFile)
 			if err == nil {
 				if fi, lerr := os.Lstat(cleanFile); lerr == nil && fi.Mode().IsRegular() {
-					envArgs, eerr := managedEnvFileArgs(projectPath)
-					if eerr != nil {
-						return "", nil, eerr
+					if trimmedProjectName != "" {
+						if verr := ValidateProjectName(trimmedProjectName); verr != nil {
+							return "", nil, verr
+						}
 					}
-					return projectPath, envArgs, nil
+					return c.resolveManagedStandardTarget(ctx, trimmedProjectName, projectPath, cleanFile)
 				} else if lerr != nil && !os.IsNotExist(lerr) {
 					return "", nil, fmt.Errorf("检查 composeFile 失败: %w", lerr)
 				}
@@ -511,6 +515,123 @@ func (c *Client) ResolveComposeTarget(ctx context.Context, projectName, composeF
 		return "", nil, errors.New("compose 文件不存在")
 	}
 	return "", nil, errors.New("项目不存在或未指定合法的 composeFile")
+}
+
+func (c *Client) resolveManagedStandardTarget(ctx context.Context, projectName, projectPath, cleanFile string) (string, []string, error) {
+	envArgs, eerr := managedEnvFileArgs(projectPath)
+	if eerr != nil {
+		return "", nil, eerr
+	}
+
+	dirName := filepath.Base(projectPath)
+	normalizedClean := normalizeCandidateConfigPath(cleanFile)
+
+	// 查询运行时项目以保留自定义 -p、多文件 -f、双主文件精确指定及外部同名项目路由
+	if runtimeList, rerr := c.listRuntimeProjects(ctx); rerr == nil {
+		type matchedItem struct {
+			name           string
+			files          []string
+			allInDir       bool
+			containsTarget bool
+		}
+		var targetMatches []matchedItem
+		var externalSameName string
+
+		for _, item := range runtimeList {
+			itemName := strings.TrimSpace(item.Name)
+			if itemName == "" {
+				continue
+			}
+			var rawSegs []string
+			var normFiles []string
+			anyInDir := false
+			allInDir := true
+			containsTarget := false
+			for _, seg := range strings.Split(strings.TrimSpace(item.ConfigFiles), ",") {
+				seg = strings.TrimSpace(seg)
+				if seg == "" {
+					continue
+				}
+				rawSegs = append(rawSegs, seg)
+				norm := normalizeCandidateConfigPath(seg)
+				normFiles = append(normFiles, norm)
+				if norm != "" && filepath.Dir(norm) == projectPath {
+					anyInDir = true
+				} else {
+					allInDir = false
+				}
+				if norm != "" && norm == normalizedClean {
+					containsTarget = true
+				}
+			}
+			if containsTarget {
+				targetMatches = append(targetMatches, matchedItem{
+					name:           itemName,
+					files:          rawSegs,
+					allInDir:       allInDir && len(rawSegs) > 0,
+					containsTarget: true,
+				})
+				continue
+			}
+			if !anyInDir && projectName != "" && strings.EqualFold(itemName, projectName) && externalSameName == "" {
+				externalSameName = itemName
+			}
+		}
+
+		if len(targetMatches) > 0 {
+			var chosen *matchedItem
+			if len(targetMatches) == 1 {
+				chosen = &targetMatches[0]
+			} else if projectName != "" {
+				for i := range targetMatches {
+					if strings.EqualFold(targetMatches[i].name, projectName) {
+						chosen = &targetMatches[i]
+						break
+					}
+				}
+			}
+			if chosen != nil {
+				needsExplicitArgs := !strings.EqualFold(chosen.name, dirName) || len(chosen.files) > 1
+				if needsExplicitArgs {
+					if chosen.allInDir {
+						validatedFiles := make([]string, 0, len(chosen.files))
+						validAll := true
+						for _, raw := range chosen.files {
+							vf, verr := validateProjectMemberConfigFile(projectPath, chosen.name, raw)
+							if verr != nil {
+								validAll = false
+								break
+							}
+							validatedFiles = append(validatedFiles, vf)
+						}
+						if validAll {
+							_, cliEnvFiles, cerr := resolveManagedProjectEnvFiles(projectPath)
+							if cerr != nil {
+								return "", nil, cerr
+							}
+							plan := DeployProjectPlan{
+								ProjectDir:         projectPath,
+								RuntimeProjectName: chosen.name,
+								EnvFiles:           cliEnvFiles,
+								DeployFiles:        validatedFiles,
+							}
+							return projectPath, plan.ComposeArgsPrefix(), nil
+						}
+					}
+					return runtimeProjectTargetArgs(chosen.name)
+				}
+			}
+		} else if externalSameName != "" {
+			return runtimeProjectTargetArgs(externalSameName)
+		}
+	}
+
+	// 同目录存在多个标准主文件时显式传入 -f cleanFile，防止 docker compose 选错文件
+	if existingMainFiles, cerr := collectExistingComposeCandidates(projectPath, primaryComposeFiles); cerr == nil && len(existingMainFiles) > 1 {
+		args := append(slices.Clone(envArgs), "-f", cleanFile)
+		return projectPath, args, nil
+	}
+	return projectPath, envArgs, nil
 }
 
 // resolveAppRootUnmanagedRuntimeTarget 解析位于 APP_PATH 根目录（relDir == "."）或二级及以上嵌套子目录（depth >= 2）中的非受管运行时单文件项目。
@@ -810,30 +931,65 @@ func (c *Client) DeleteProject(ctx context.Context, projectName, composeFile str
 		return fmt.Errorf("%w: %s", ErrSymlinkPath, cleanFile)
 	}
 	dirName := filepath.Base(projectPath)
+	normalizedClean := normalizeCandidateConfigPath(cleanFile)
 
-	projects, err := c.ListProjects(ctx)
+	runtimeList, err := c.listRuntimeProjects(ctx)
 	if err != nil {
-		logger.Logger.Error("查询项目状态失败", zap.String("project", dirName), logger.ZapErr(err))
+		logger.Logger.Error("查询运行时项目状态失败", zap.String("project", dirName), logger.ZapErr(err))
 		return errors.New("查询项目状态失败: " + err.Error())
 	}
 
-	currentStatus := StatusDraft
-	normalizedClean := normalizeComposePath(cleanFile)
-	for _, p := range projects {
-		if strings.EqualFold(p.Name, dirName) || (normalizedClean != "" && normalizeComposePath(p.ComposeFile) == normalizedClean) {
-			currentStatus = p.Status
-			break
+	var matchedTargetRuntime *ListOutput
+	var otherDirRuntimeNames []string
+	var externalSameName string
+
+	for i := range runtimeList {
+		item := &runtimeList[i]
+		itemName := strings.TrimSpace(item.Name)
+		if itemName == "" {
+			continue
+		}
+		anyInDir := false
+		containsTarget := false
+		for _, seg := range strings.Split(strings.TrimSpace(item.ConfigFiles), ",") {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			norm := normalizeCandidateConfigPath(seg)
+			if norm != "" && filepath.Dir(norm) == projectPath {
+				anyInDir = true
+			}
+			if norm != "" && normalizedClean != "" && norm == normalizedClean {
+				containsTarget = true
+			}
+		}
+		if containsTarget {
+			if matchedTargetRuntime == nil || (projectName != "" && strings.EqualFold(itemName, strings.TrimSpace(projectName))) {
+				matchedTargetRuntime = item
+			}
+			continue
+		}
+		if anyInDir {
+			otherDirRuntimeNames = append(otherDirRuntimeNames, itemName)
+			continue
+		}
+		if strings.EqualFold(itemName, dirName) && externalSameName == "" {
+			externalSameName = itemName
 		}
 	}
 
-	if currentStatus != StatusDraft {
-		envArgs, err := managedEnvFileArgs(projectPath)
-		if err != nil {
-			return err
+	if matchedTargetRuntime != nil {
+		execPath, prefixArgs, rerr := c.ResolveComposeTarget(ctx, matchedTargetRuntime.Name, cleanFile)
+		if rerr != nil {
+			execPath, prefixArgs, rerr = runtimeProjectTargetArgs(matchedTargetRuntime.Name)
+			if rerr != nil {
+				return rerr
+			}
 		}
-		args := append(slices.Clone(envArgs), "down", "--volumes", "--remove-orphans")
+		args := append(slices.Clone(prefixArgs), "down", "--volumes", "--remove-orphans")
 		res := ExecuteDockerComposeCommand(ctx, ExecDockerComposeOptions{
-			ExecPath:      projectPath,
+			ExecPath:      execPath,
 			Args:          args,
 			OperationName: "delete project (status changed)",
 			NeedOutput:    true,
@@ -844,7 +1000,29 @@ func (c *Client) DeleteProject(ctx context.Context, projectName, composeFile str
 		return nil
 	}
 
-	logger.Logger.Info("删除项目目录", zap.String("path", projectPath), zap.String("status", string(currentStatus)))
+	if len(otherDirRuntimeNames) > 0 {
+		return fmt.Errorf("目录 %s 存在运行中的 Compose 项目 (%s)，已拒绝删除项目目录", dirName, strings.Join(otherDirRuntimeNames, ", "))
+	}
+
+	if externalSameName != "" {
+		execPath, prefixArgs, rerr := runtimeProjectTargetArgs(externalSameName)
+		if rerr != nil {
+			return rerr
+		}
+		args := append(slices.Clone(prefixArgs), "down", "--volumes", "--remove-orphans")
+		res := ExecuteDockerComposeCommand(ctx, ExecDockerComposeOptions{
+			ExecPath:      execPath,
+			Args:          args,
+			OperationName: "delete project (external runtime)",
+			NeedOutput:    true,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		return nil
+	}
+
+	logger.Logger.Info("删除项目目录", zap.String("path", projectPath), zap.String("status", string(StatusDraft)))
 	if err := os.RemoveAll(projectPath); err != nil {
 		logger.Logger.Error("删除项目目录失败", zap.String("path", projectPath), logger.ZapErr(err))
 		return errors.New("删除项目目录失败: " + err.Error())
@@ -1925,30 +2103,86 @@ func (c *Client) SaveProjectPlanForDeploy(ctx context.Context, name string, comp
 	return plan, nil
 }
 
-// GetProjectYaml 读取项目的 compose YAML 文件内容（严格校验位于 APP_PATH 内且拒绝符号链接）
+// GetProjectYaml 读取项目的 compose YAML 文件内容（严格校验位于 APP_PATH 一级受管子目录内且拒绝符号链接）
 func (c *Client) GetProjectYaml(file string) (string, error) {
-	_, cleanFile, err := ValidateComposeFilePath(file)
+	return c.readManagedYamlFile(file)
+}
+
+// GetProjectYamlForProject 校验项目名与文件归属后读取受管目录内的 YAML（支持受管自定义 .yml/.yaml 文件）。
+func (c *Client) GetProjectYamlForProject(ctx context.Context, projectName, file string) (string, error) {
+	if err := ValidateProjectName(projectName); err != nil {
+		return "", err
+	}
+	cleanFile, projectDir, err := validateManagedYamlPath(file)
 	if err != nil {
 		return "", err
 	}
-
-	fi, err := os.Lstat(cleanFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			logger.Logger.Error("Compose 文件不存在", zap.String("file", cleanFile))
-			return "", errors.New("compose 文件不存在")
+	if !strings.EqualFold(filepath.Base(projectDir), projectName) {
+		owned := false
+		if runtimeList, rerr := c.listRuntimeProjects(ctx); rerr == nil {
+			normTarget := normalizeCandidateConfigPath(cleanFile)
+			for _, item := range runtimeList {
+				if !strings.EqualFold(strings.TrimSpace(item.Name), projectName) {
+					continue
+				}
+				for _, seg := range strings.Split(strings.TrimSpace(item.ConfigFiles), ",") {
+					if norm := normalizeCandidateConfigPath(seg); norm != "" && norm == normTarget {
+						owned = true
+						break
+					}
+				}
+				if owned {
+					break
+				}
+			}
 		}
-		return "", errors.New("读取 Compose 文件失败: " + err.Error())
+		if !owned {
+			return "", fmt.Errorf("compose 文件 %s 不属于项目 %s", file, projectName)
+		}
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%w: %s", ErrSymlinkPath, cleanFile)
-	}
-
 	content, err := os.ReadFile(cleanFile)
 	if err != nil {
 		logger.Logger.Error("读取 Compose 文件失败", zap.String("file", cleanFile), logger.ZapErr(err))
 		return "", errors.New("读取 Compose 文件失败: " + err.Error())
 	}
+	return string(content), nil
+}
 
+func validateManagedYamlPath(file string) (cleanFile string, projectDir string, err error) {
+	trimmed := strings.TrimSpace(file)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", "", errors.New("非法的 composeFile 路径")
+	}
+	if strings.Contains(trimmed, ",") {
+		return "", "", ErrMultipleComposeFiles
+	}
+	if hasPathTraversalSegment(trimmed) {
+		return "", "", fmt.Errorf("%w: %s", ErrTraversalPath, file)
+	}
+	absFile, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("解析 composeFile 路径失败: %w", err)
+	}
+	projectDir, err = ValidateProjectDir(filepath.Dir(absFile))
+	if err != nil {
+		return "", "", err
+	}
+	cleanFile, err = validateProjectMemberConfigFile(projectDir, filepath.Base(projectDir), trimmed)
+	if err != nil {
+		return "", "", err
+	}
+	return cleanFile, projectDir, nil
+}
+
+func (c *Client) readManagedYamlFile(file string) (string, error) {
+	cleanFile, _, err := validateManagedYamlPath(file)
+	if err != nil {
+		return "", err
+	}
+	content, err := os.ReadFile(cleanFile)
+	if err != nil {
+		logger.Logger.Error("读取 Compose 文件失败", zap.String("file", cleanFile), logger.ZapErr(err))
+		return "", errors.New("读取 Compose 文件失败: " + err.Error())
+	}
 	return string(content), nil
 }

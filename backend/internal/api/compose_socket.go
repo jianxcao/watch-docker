@@ -71,7 +71,8 @@ func (s *Server) bindComposeDeployPlan(id uint64, plan composecli.DeployProjectP
 		if rp != "" && (other.runtimeProject == rp || (other.runtimeProject == "" && other.dirProjectHint == rp)) {
 			return fmt.Errorf("项目 %s 正在部署中，请等待当前部署完成后重试", plan.RuntimeProjectName)
 		}
-		if rp == "" && entry.dirProjectHint != "" && other.runtimeProject == entry.dirProjectHint {
+		if rp == "" && entry.dirProjectHint != "" &&
+			(other.runtimeProject == entry.dirProjectHint || (other.runtimeProject == "" && other.dirProjectHint == entry.dirProjectHint)) {
 			return fmt.Errorf("项目 %s 正在部署中，请等待当前部署完成后重试", entry.dirProjectHint)
 		}
 	}
@@ -141,7 +142,9 @@ func (s *Server) handleComposeCreateAndUpWebSocketCustom(c *gin.Context, appPath
 		s.activeComposeDeploys = make(map[uint64]*composeDeployEntry)
 	}
 	for _, e := range s.activeComposeDeploys {
-		if e.cleanDir == cleanDir || (e.runtimeProject != "" && e.runtimeProject == hint) {
+		if e.cleanDir == cleanDir ||
+			(hint != "" && e.runtimeProject == hint) ||
+			(hint != "" && e.runtimeProject == "" && e.dirProjectHint == hint) {
 			s.composeUpMu.Unlock()
 			sendComposeUpConflictAndClose(conn, "项目正在部署中，请等待当前部署完成后重试")
 			return

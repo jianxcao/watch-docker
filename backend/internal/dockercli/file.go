@@ -473,13 +473,22 @@ func (c *Client) ListContainerDirectory(ctx context.Context, containerID, rawPat
 	}, nil
 }
 
+const (
+	maxArchiveListBytes   int64 = 64 * 1024 * 1024 // 64MB 归档流上限，防止大目录递归打包拖垮 I/O
+	maxArchiveListEntries       = 50000
+	archiveListTimeout          = 30 * time.Second
+)
+
 // listContainerDirectoryFromArchive 通过 Docker Archive API (CopyFromContainer) 列出目录
 func (c *Client) listContainerDirectoryFromArchive(ctx context.Context, containerID, safePath string) (*FileListResult, error) {
+	archiveCtx, cancel := context.WithTimeout(ctx, archiveListTimeout)
+	defer cancel()
+
 	archivePath := safePath
 	if archivePath != "/" {
 		archivePath += "/"
 	}
-	copyRes, err := c.docker.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: archivePath})
+	copyRes, err := c.docker.CopyFromContainer(archiveCtx, containerID, client.CopyFromContainerOptions{SourcePath: archivePath})
 	if err != nil {
 		return nil, fmt.Errorf("archive API failed: %w", err)
 	}
@@ -502,16 +511,28 @@ func (c *Client) listContainerDirectoryFromArchive(ctx context.Context, containe
 		}
 	}
 
-	tarReader := tar.NewReader(copyRes.Content)
+	limitedReader := &io.LimitedReader{R: copyRes.Content, N: maxArchiveListBytes + 1}
+	tarReader := tar.NewReader(limitedReader)
 	entries := []FileEntry{}
+	seenEntries := 0
 
 	for {
+		if archiveCtx.Err() != nil {
+			return nil, fmt.Errorf("目录归档读取超时: %w", archiveCtx.Err())
+		}
 		header, err := tarReader.Next()
+		if limitedReader.N <= 0 {
+			return nil, fmt.Errorf("目录归档体积超过上限 (%d MB)，请改用子目录或确保容器具备 ls 命令", maxArchiveListBytes/(1024*1024))
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read tar entry failed: %w", err)
+		}
+		seenEntries++
+		if seenEntries > maxArchiveListEntries {
+			return nil, fmt.Errorf("目录包含过多嵌套条目 (超过 %d 项)，无法通过归档接口列出", maxArchiveListEntries)
 		}
 
 		name := strings.Trim(strings.TrimPrefix(header.Name, "./"), "/")

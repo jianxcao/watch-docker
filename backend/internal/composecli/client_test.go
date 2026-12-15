@@ -2586,3 +2586,66 @@ func TestNestedRuntimeProjectListAndResolveTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteProjectDraftProtectsSiblingRunningProjectAndProjectNameWhitespace(t *testing.T) {
+	appRoot := t.TempDir()
+	origEnv := conf.EnvCfg
+	cp := *origEnv
+	conf.EnvCfg = &cp
+	conf.EnvCfg.APP_PATH = appRoot
+	t.Cleanup(func() { conf.EnvCfg = origEnv })
+
+	// 1. ValidateProjectName 拒绝前后空白字符
+	if err := ValidateProjectName(" myapp "); err == nil {
+		t.Fatal("expected ValidateProjectName to reject leading/trailing whitespace")
+	}
+	if err := ValidateProjectName("myapp\n"); err == nil {
+		t.Fatal("expected ValidateProjectName to reject trailing newline")
+	}
+
+	// 2. 同目录双主文件：compose.yaml 为草稿，docker-compose.yml 为运行中 -> 删除草稿不得 RemoveAll 整个目录
+	projDir := filepath.Join(appRoot, "dual")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	draftFile := filepath.Join(projDir, "compose.yaml")
+	runningFile := filepath.Join(projDir, "docker-compose.yml")
+	if err := os.WriteFile(draftFile, []byte("services:\n  a:\n    image: alpine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runningFile, []byte("services:\n  b:\n    image: nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := &Client{
+		RuntimeProjectsLister: func(ctx context.Context) ([]ListOutput, error) {
+			return []ListOutput{
+				{
+					Name:        "dual-running",
+					Status:      "running(1)",
+					ConfigFiles: runningFile,
+				},
+			}, nil
+		},
+	}
+
+	if err := cli.DeleteProject(context.Background(), "dual", draftFile, StatusDraft); err == nil {
+		t.Fatal("expected DeleteProject(StatusDraft) to refuse removing directory with sibling running project")
+	}
+	if _, err := os.Stat(runningFile); err != nil {
+		t.Fatalf("expected running compose file to remain intact, got err=%v", err)
+	}
+
+	// 3. GetProjectYamlForProject 支持受管自定义 .yml 并阻止越权跨项目读取
+	customFile := filepath.Join(projDir, "prod.yml")
+	if err := os.WriteFile(customFile, []byte("services:\n  prod:\n    image: alpine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	content, err := cli.GetProjectYamlForProject(context.Background(), "dual", customFile)
+	if err != nil || !strings.Contains(content, "prod:") {
+		t.Fatalf("expected managed custom yaml readable for owning project, got content=%q err=%v", content, err)
+	}
+	if _, err := cli.GetProjectYamlForProject(context.Background(), "other-proj", customFile); err == nil {
+		t.Fatal("expected cross-project yaml read to be rejected")
+	}
+}

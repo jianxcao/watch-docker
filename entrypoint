@@ -102,4 +102,4 @@ echo "Starting notification service as watch-docker user (${PUID}:${PGID})"
 
 
 # 启动后端服务（仅传用户名使 gosu 通过 initgroups 保留附加组，包括 docker.sock 组）
-exec gosu watch-docker /app/watch-docker
+exec gosu watch-docker /app/watch-docker "$@"

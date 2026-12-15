@@ -397,7 +397,7 @@ docker run -d \
 | `USER_NAME`                 | `admin`         | 登录用户名                                            |
 | `USER_PASSWORD`             | `admin`         | 登录密码                                              |
 | `TZ`                        | `Asia/Shanghai` | 时区设置                                              |
-| `PORT`                      | `8088`          | 服务端口                                              |
+| `PORT`                      | `8080`          | 服务端口                                              |
 | `IS_OPEN_DOCKER_SHELL`      | `false`         | 是否开启 Shell 终端功能（⚠️ 高风险）                  |
 | `TERMINAL_TARGET`           | `local`         | 终端目标：`local`（当前环境）或 `host`（Linux 宿主机） |
 | `IS_SECONDARY_VERIFICATION` | `false`         | 是否开启二次验证（OTP/WebAuthn）                      |

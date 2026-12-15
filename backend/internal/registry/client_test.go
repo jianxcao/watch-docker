@@ -1858,3 +1858,86 @@ func TestDirectRegistryCredentialOrigin(t *testing.T) {
 		}
 	})
 }
+
+func TestMirrorSSRFAndHTTPSDowngradeProtection(t *testing.T) {
+	pubHTTPS, ok := dockercli.ParseMirrorEndpoint("https://mirror.example.com")
+	if !ok {
+		t.Fatal("expected valid public https mirror")
+	}
+	localHTTP, ok := dockercli.ParseMirrorEndpoint("http://192.168.1.10:5000")
+	if !ok {
+		t.Fatal("expected valid private http mirror")
+	}
+
+	mustReject := []struct {
+		name   string
+		ep     dockercli.MirrorEndpoint
+		target string
+	}{
+		{"https downgrade to http", pubHTTPS, "http://auth.other.com/token"},
+		{"public mirror to loopback", pubHTTPS, "https://127.0.0.1:8080/admin"},
+		{"public mirror to localhost", pubHTTPS, "https://localhost/token"},
+		{"public mirror to metadata", pubHTTPS, "https://169.254.169.254/latest/meta-data/"},
+		{"public mirror to rfc1918", pubHTTPS, "https://10.0.0.1/secret"},
+		{"private mirror to cloud metadata", localHTTP, "http://169.254.169.254/latest/meta-data/"},
+	}
+	for _, tc := range mustReject {
+		u, err := validateMirrorHTTPURL(tc.target)
+		if err != nil {
+			t.Fatalf("%s: unexpected parse err: %v", tc.name, err)
+		}
+		if err := validateCrossOriginMirrorTarget(tc.ep, u); err == nil {
+			t.Fatalf("%s: expected validateCrossOriginMirrorTarget to reject %s", tc.name, tc.target)
+		}
+	}
+
+	// 公网 https mirror 同源或跨源公网 https 应放行
+	if u, _ := validateMirrorHTTPURL("https://auth.example.org/token"); validateCrossOriginMirrorTarget(pubHTTPS, u) != nil {
+		t.Fatal("expected public https cross-origin auth realm to be allowed")
+	}
+
+	// ParseMirrorEndpoint 必须拒绝非 http/https、userinfo、空主机名、query
+	for _, bad := range []string{
+		"ftp://mirror.example.com",
+		"https://:443",
+		"https://user:pass@mirror.example.com",
+		"https://mirror.example.com/v2?foo=bar",
+	} {
+		if _, ok := dockercli.ParseMirrorEndpoint(bad); ok {
+			t.Fatalf("expected ParseMirrorEndpoint(%q) to fail", bad)
+		}
+	}
+}
+
+func TestMirrorCredentialsEmptyEntryClearsPrevious(t *testing.T) {
+	dir := t.TempDir()
+	origCfg := config.Get()
+	t.Cleanup(func() {
+		if origCfg != nil {
+			config.SetGlobal(origCfg)
+		}
+	})
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlCfg := `registry:
+  auth:
+    - host: https://mirror.example.com
+      username: alice
+      token: secret
+    - host: https://mirror.example.com
+      username: ""
+      token: ""
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	c := New()
+	ep, _ := dockercli.ParseMirrorEndpoint("https://mirror.example.com")
+	realm, _ := validateMirrorHTTPURL("https://mirror.example.com/token")
+	if _, ok := c.credentialForMirrorRealm(ep, realm); ok {
+		t.Fatal("expected trailing empty auth entry to clear previous mirror credential")
+	}
+}

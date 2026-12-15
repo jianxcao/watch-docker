@@ -9,17 +9,24 @@ import (
 const bufferSize = 500
 
 var (
-	subscribersMu sync.Mutex
-	subscribers   = make(map[chan string]struct{})
-	logBuffer     []string
+	subscribersMu     sync.Mutex
+	subscribers       = make(map[chan string]struct{})
+	subscribersClosed bool
+	logBuffer         []string
 )
 
 // Subscribe 创建一个新的日志订阅通道，并在持锁期间同步写入历史缓冲区日志，
 // 避免异步 goroutine 向已关闭的 channel 发送导致 panic，以及历史与实时日志乱序。
+// 若已进入停机关闭阶段（CloseAllSubscribers 已调用），直接返回已关闭通道避免阻塞优雅停机。
 func Subscribe() chan string {
 	ch := make(chan string, bufferSize+100)
 
 	subscribersMu.Lock()
+	if subscribersClosed {
+		subscribersMu.Unlock()
+		close(ch)
+		return ch
+	}
 	if len(logBuffer) > 0 {
 		historyMsg := createArrayMessage(logBuffer)
 		select {
@@ -57,13 +64,21 @@ func Unsubscribe(ch chan string) {
 	subscribersMu.Unlock()
 }
 
-// CloseAllSubscribers 关闭所有当前日志订阅者通道，唤醒阻塞中的 SSE 请求以便优雅停机
+// CloseAllSubscribers 关闭所有当前日志订阅者通道，并拒绝后续新订阅，唤醒阻塞中的 SSE 请求以便优雅停机
 func CloseAllSubscribers() {
 	subscribersMu.Lock()
+	subscribersClosed = true
 	for ch := range subscribers {
 		delete(subscribers, ch)
 		close(ch)
 	}
+	subscribersMu.Unlock()
+}
+
+// ReopenSubscribers 重新开放日志订阅（主要用于测试场景复位）
+func ReopenSubscribers() {
+	subscribersMu.Lock()
+	subscribersClosed = false
 	subscribersMu.Unlock()
 }
 

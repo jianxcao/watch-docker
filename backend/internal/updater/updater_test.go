@@ -655,3 +655,69 @@ func TestUpdateContainerPreservesExistingEnvAndMergesNewImageEnv(t *testing.T) {
 		t.Fatalf("expected replaced container name %q, got %q", containerName, gotName)
 	}
 }
+
+func TestBuildNewContainerConfigsSkipsDynamicAndIPvlanMAC(t *testing.T) {
+	u := &Updater{}
+
+	// 1. 运行态 bridge 自动派生 MAC（02:42:ac:11:00:02），停机后 stoppedNetworkSettings 无 MAC -> 不应复制动态 MAC
+	dynMAC := network.HardwareAddr{0x02, 0x42, 0xac, 0x11, 0x00, 0x02}
+	explicitMAC := network.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	uctx := &updateContext{
+		containerID: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+		imageRef:    "nginx:latest",
+		wasRunning:  true,
+		oldInfo: container.InspectResponse{
+			ID:     "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+			Name:   "/web",
+			Config: &container.Config{Image: "nginx:old"},
+			HostConfig: &container.HostConfig{
+				NetworkMode: "custom-net",
+			},
+			NetworkSettings: &container.NetworkSettings{
+				Networks: map[string]*network.EndpointSettings{
+					"custom-net": {MacAddress: dynMAC},
+					"ipvlan-net": {MacAddress: explicitMAC},
+					"static-net": {MacAddress: explicitMAC},
+				},
+			},
+		},
+		stoppedNetworkSettings: &container.NetworkSettings{
+			Networks: map[string]*network.EndpointSettings{
+				"custom-net": {MacAddress: nil},
+				"ipvlan-net": {MacAddress: explicitMAC},
+				"static-net": {MacAddress: explicitMAC},
+			},
+		},
+		ipvlanNetworks: map[string]bool{
+			"ipvlan-net": true,
+		},
+	}
+
+	_, _, netCfg, _, extra := u.buildNewContainerConfigs(uctx)
+	if len(netCfg.EndpointsConfig["custom-net"].MacAddress) != 0 {
+		t.Fatalf("expected dynamic MAC stripped after stop, got %s", netCfg.EndpointsConfig["custom-net"].MacAddress)
+	}
+	if len(extra["ipvlan-net"].MacAddress) != 0 {
+		t.Fatalf("expected ipvlan MAC always stripped, got %s", extra["ipvlan-net"].MacAddress)
+	}
+	if extra["static-net"].MacAddress.String() != explicitMAC.String() {
+		t.Fatalf("expected explicit MAC preserved, got %s", extra["static-net"].MacAddress)
+	}
+}
+
+func TestIsSelfContainerDetection(t *testing.T) {
+	u := &Updater{
+		selfContainerIDFn: func() string {
+			return "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+		},
+	}
+	if !u.IsSelfContainer("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789") {
+		t.Fatal("expected exact self container ID to match")
+	}
+	if !u.IsSelfContainer("abcdef012345") {
+		t.Fatal("expected 12-char prefix self container ID to match")
+	}
+	if u.IsSelfContainer("1111111111111111111111111111111111111111111111111111111111111111") {
+		t.Fatal("expected different container ID not to match")
+	}
+}

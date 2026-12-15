@@ -420,7 +420,6 @@ func (c *Client) UpdateManifestCredentials() {
 				continue
 			}
 			hasAnyCred := strings.TrimSpace(auth.Username) != "" || strings.TrimSpace(auth.Token) != ""
-			hasFullCred := strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Token) != ""
 
 			if origin, ok := parseDirectRegistryOrigin(rawHost); ok {
 				if origin.scheme == "http" {
@@ -436,12 +435,14 @@ func (c *Client) UpdateManifestCredentials() {
 				}
 			}
 
-			if hasFullCred {
-				if mirrorOrig, ok := parseConfiguredMirrorOrigin(rawHost); ok {
+			if mirrorOrig, ok := parseConfiguredMirrorOrigin(rawHost); ok {
+				if hasAnyCred {
 					snap.mirrorCredentials[mirrorOrig] = authn.AuthConfig{
 						Username: auth.Username,
 						Password: auth.Token,
 					}
+				} else {
+					delete(snap.mirrorCredentials, mirrorOrig)
 				}
 			}
 		}

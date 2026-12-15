@@ -280,6 +280,10 @@ func (s *Scheduler) RunScanAndUpdate(ctx context.Context) {
 		if runCtx.Err() != nil {
 			break
 		}
+		if s.updater.IsSelfContainer(st.ID) {
+			s.logger.Info(fmt.Sprintf("跳过 watch-docker 自身容器自动更新: %s", st.Name))
+			continue
+		}
 		uctx, cancel := context.WithTimeout(runCtx, 10*time.Minute)
 		s.logger.Info(fmt.Sprintf("开始执行更新任务: %s", st.Name))
 		if _, err := s.updater.UpdateContainer(uctx, st.ID, st.Image); err != nil {

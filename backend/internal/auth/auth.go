@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -20,10 +21,12 @@ import (
 )
 
 var (
-	jwtSecret       []byte
-	jwtSecretOnce   sync.Once
-	ErrInvalidToken = errors.New("invalid token")
-	ErrTokenExpired = errors.New("token expired")
+	jwtSecret          []byte
+	jwtSecretOnce      sync.Once
+	tempTokenMu        sync.Mutex
+	consumedTempTokens = make(map[string]time.Time)
+	ErrInvalidToken    = errors.New("invalid token")
+	ErrTokenExpired    = errors.New("token expired")
 )
 
 func initJWTSecret() {
@@ -70,8 +73,57 @@ type Claims struct {
 }
 
 func hashPassword(password string) string {
-	hash := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(hash[:])
+	mac := hmac.New(sha256.New, getJWTSecret())
+	_, _ = mac.Write([]byte(password))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func newTokenID() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func isTempTokenConsumed(jti string) bool {
+	if jti == "" {
+		return false
+	}
+	now := time.Now()
+	tempTokenMu.Lock()
+	defer tempTokenMu.Unlock()
+	exp, ok := consumedTempTokens[jti]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(consumedTempTokens, jti)
+		return false
+	}
+	return true
+}
+
+func consumeTempTokenID(jti string, expiresAt time.Time) bool {
+	if jti == "" {
+		return true
+	}
+	now := time.Now()
+	if expiresAt.IsZero() || expiresAt.Before(now) {
+		expiresAt = now.Add(15 * time.Minute)
+	}
+	tempTokenMu.Lock()
+	defer tempTokenMu.Unlock()
+	for id, exp := range consumedTempTokens {
+		if now.After(exp) {
+			delete(consumedTempTokens, id)
+		}
+	}
+	if _, exists := consumedTempTokens[jti]; exists {
+		return false
+	}
+	consumedTempTokens[jti] = expiresAt
+	return true
 }
 
 func GenerateToken(username string) (string, error) {
@@ -101,6 +153,7 @@ func GenerateTempToken(username string) (string, error) {
 		TwoFAVerified: false,
 		IsTempToken:   true,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        newTokenID(),
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
@@ -115,6 +168,13 @@ func UpgradeTempToken(tempToken string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var exp time.Time
+	if claims.ExpiresAt != nil {
+		exp = claims.ExpiresAt.Time
+	}
+	if !consumeTempTokenID(claims.ID, exp) {
+		return "", errors.New("临时令牌已使用，请重新登录")
+	}
 	return GenerateToken(claims.Username)
 }
 
@@ -126,6 +186,9 @@ func ValidateTempToken(tokenString string) (*Claims, error) {
 
 	if !claims.IsTempToken {
 		return nil, errors.New("not a temp token")
+	}
+	if isTempTokenConsumed(claims.ID) {
+		return nil, errors.New("临时令牌已使用，请重新登录")
 	}
 
 	return claims, nil
@@ -216,6 +279,12 @@ func AuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		if claims.IsTempToken && isTempTokenConsumed(claims.ID) {
+			c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "临时令牌已使用，请重新登录"})
+			c.Abort()
+			return
+		}
+
 		c.Set("username", claims.Username)
 		c.Set("isTempToken", false)
 		c.Next()
@@ -269,6 +338,12 @@ func TempTokenMiddleware() gin.HandlerFunc {
 		currentPasswordHash := hashPassword(envCfg.USER_PASSWORD)
 		if claims.PasswordHash != currentPasswordHash {
 			c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "token已失效，请重新登录"})
+			c.Abort()
+			return
+		}
+
+		if claims.IsTempToken && isTempTokenConsumed(claims.ID) {
+			c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "message": "临时令牌已使用，请重新登录"})
 			c.Abort()
 			return
 		}

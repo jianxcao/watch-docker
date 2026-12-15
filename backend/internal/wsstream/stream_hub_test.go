@@ -370,3 +370,47 @@ func TestStreamManagerClosePreventsNewStreamsWhileStopping(t *testing.T) {
 		t.Fatalf("expected 0 hubs after Close completes, got %d", mgr.GetHubCount())
 	}
 }
+
+func TestStreamHubRegisterClientRejectsDuringClosingWithoutClosingConn(t *testing.T) {
+	src := &trackedRejectSource{key: "closing-hub", startCalled: &atomic.Int32{}}
+	hub := NewStreamHub[string](src, nil)
+	go hub.Run()
+
+	// 模拟数据源结束前已置 closing 标志，但 Hub 主循环尚未消费 sourceDone
+	hub.closing.Store(true)
+
+	// 建立真实 websocket 连接验证拒绝注册时不会关闭 conn
+	var serverConn *websocket.Conn
+	connReady := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		serverConn = c
+		close(connReady)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer clientConn.Close()
+	<-connReady
+	defer serverConn.Close()
+
+	c := NewClient[string](serverConn, hub, "late-client")
+	if hub.RegisterClient(c) {
+		t.Fatal("expected RegisterClient to return false when hub is closing")
+	}
+	// serverConn 仍应可正常写出（未被 RegisterClient 拒绝分支关闭）
+	if err := serverConn.WriteMessage(websocket.TextMessage, []byte("still-open")); err != nil {
+		t.Fatalf("expected connection not closed on rejected RegisterClient, write err=%v", err)
+	}
+
+	hub.cancel()
+	<-hub.done
+}

@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -266,6 +268,158 @@ func sameMirrorOrigin(ep dockercli.MirrorEndpoint, target *url.URL) bool {
 	return sameURLOrigin(epURL, target)
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isAlwaysBlockedCrossOriginIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified()
+}
+
+func isRestrictedSSRFIp(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return isRestrictedSSRFIp(ip)
+	}
+	return false
+}
+
+// validateCrossOriginMirrorTarget 校验跨源 realm 或重定向目标，防止 HTTPS 降级与 SSRF（访问内网/回环/云元数据）。
+func validateCrossOriginMirrorTarget(ep dockercli.MirrorEndpoint, target *url.URL) error {
+	if target == nil {
+		return errors.New("空的跨源目标 URL")
+	}
+	if sameMirrorOrigin(ep, target) {
+		return nil
+	}
+	if strings.EqualFold(ep.Scheme, "https") && !strings.EqualFold(target.Scheme, "https") {
+		return fmt.Errorf("拒绝 HTTPS mirror 跨源降级到明文 HTTP: %s", target.Host)
+	}
+	targetHost := strings.ToLower(strings.TrimSpace(target.Hostname()))
+	if targetHost == "" {
+		return errors.New("空的跨源目标主机名")
+	}
+	if ip := net.ParseIP(targetHost); ip != nil && isAlwaysBlockedCrossOriginIP(ip) {
+		return fmt.Errorf("拒绝跨源访问受限地址: %s", targetHost)
+	}
+	epURL, err := validateMirrorHTTPURL(ep.BaseURL())
+	if err != nil {
+		return err
+	}
+	epIsLocal := isLocalOrPrivateHost(epURL.Hostname())
+	if !epIsLocal && isLocalOrPrivateHost(targetHost) {
+		return fmt.Errorf("拒绝公网 mirror 跨源访问内网或回环地址: %s", targetHost)
+	}
+	return nil
+}
+
+type mirrorProxyAddrCtxKey struct{}
+
+type proxyAwareMirrorRoundTripper struct {
+	tr *http.Transport
+}
+
+func (p *proxyAwareMirrorRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.tr.Proxy != nil {
+		if proxyURL, err := p.tr.Proxy(req); err == nil && proxyURL != nil && proxyURL.Hostname() != "" {
+			proxyAddr := strings.ToLower(net.JoinHostPort(proxyURL.Hostname(), effectivePort(proxyURL.Scheme, proxyURL.Port())))
+			req = req.Clone(context.WithValue(req.Context(), mirrorProxyAddrCtxKey{}, proxyAddr))
+		}
+	}
+	return p.tr.RoundTrip(req)
+}
+
+func (c *Client) mirrorTransportFor(ep dockercli.MirrorEndpoint) http.RoundTripper {
+	baseTr := c.getTransport()
+	if baseTr == nil {
+		baseTr = http.DefaultTransport.(*http.Transport)
+	}
+	tr := baseTr.Clone()
+	tr.DisableKeepAlives = true
+	epURL, epErr := validateMirrorHTTPURL(ep.BaseURL())
+	epHost := ""
+	epPort := ""
+	epIsLocal := false
+	if epErr == nil && epURL != nil {
+		epHost = strings.ToLower(strings.TrimSpace(epURL.Hostname()))
+		epPort = effectivePort(epURL.Scheme, epURL.Port())
+		epIsLocal = isLocalOrPrivateHost(epHost)
+	}
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		lowerHost := strings.ToLower(strings.TrimSpace(host))
+		// 允许连接用户显式配置的 HTTP/HTTPS 代理（如 127.0.0.1:7890）
+		if proxyAddr, ok := ctx.Value(mirrorProxyAddrCtxKey{}).(string); ok && proxyAddr != "" {
+			if strings.ToLower(net.JoinHostPort(lowerHost, port)) == proxyAddr {
+				return dialer.DialContext(ctx, network, addr)
+			}
+		}
+		isSameEndpointHost := epHost != "" && lowerHost == epHost && (epPort == "" || port == epPort)
+		if isSameEndpointHost {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isAlwaysBlockedCrossOriginIP(ipAddr.IP) {
+				return nil, fmt.Errorf("拒绝跨源连接受限地址: %s (%s)", host, ipAddr.IP.String())
+			}
+			if !epIsLocal && isRestrictedSSRFIp(ipAddr.IP) {
+				return nil, fmt.Errorf("拒绝公网 mirror 跨源连接内网或回环地址: %s (%s)", host, ipAddr.IP.String())
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("无法解析目标主机: %s", host)
+	}
+	return &proxyAwareMirrorRoundTripper{tr: tr}
+}
+
 func (c *Client) credentialForMirrorRealm(ep dockercli.MirrorEndpoint, realm *url.URL) (authn.AuthConfig, bool) {
 	if !sameMirrorOrigin(ep, realm) {
 		return authn.AuthConfig{}, false
@@ -286,21 +440,25 @@ func (c *Client) credentialForMirrorRealm(ep dockercli.MirrorEndpoint, realm *ur
 	c.credsMu.RLock()
 	cred, ok := c.creds.mirrorCredentials[origin]
 	c.credsMu.RUnlock()
-	if !ok || cred.Username == "" || cred.Password == "" {
+	if !ok || (strings.TrimSpace(cred.Username) == "" && strings.TrimSpace(cred.Password) == "") {
 		return authn.AuthConfig{}, false
 	}
 	return cred, true
 }
 
-func (c *Client) mirrorHTTPClient(credentialed bool) *http.Client {
+func (c *Client) mirrorHTTPClient(ep dockercli.MirrorEndpoint, credentialed bool) *http.Client {
 	return &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: c.getTransport(),
+		Transport: c.mirrorTransportFor(ep),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
 			if _, err := validateMirrorHTTPURL(req.URL.String()); err != nil {
+				req.Header.Del("Authorization")
+				return err
+			}
+			if err := validateCrossOriginMirrorTarget(ep, req.URL); err != nil {
 				req.Header.Del("Authorization")
 				return err
 			}
@@ -369,7 +527,7 @@ func (c *Client) fetchManifestFromMirror(ctx context.Context, ep dockercli.Mirro
 	mirrorBase := ep.BaseURL()
 	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", mirrorBase, mirrorRepoPath, tag)
 
-	body, headers, status, err := c.requestManifest(ctx, manifestURL, "")
+	body, headers, status, err := c.requestManifest(ctx, ep, manifestURL, "")
 	if err != nil {
 		return nil, "", "", "", err
 	}
@@ -384,7 +542,7 @@ func (c *Client) fetchManifestFromMirror(ctx context.Context, ep dockercli.Mirro
 			return nil, "", "", "", fmt.Errorf("mirror %s 认证失败: %w", ep.HostWithPrefix(), terr)
 		}
 		bearer = token
-		body, headers, status, err = c.requestManifest(ctx, manifestURL, bearer)
+		body, headers, status, err = c.requestManifest(ctx, ep, manifestURL, bearer)
 		if err != nil {
 			return nil, "", "", "", err
 		}
@@ -418,11 +576,11 @@ func (c *Client) fetchChildManifestConfigDigest(ctx context.Context, ep dockercl
 		return ""
 	}
 	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", ep.BaseURL(), mirrorRepoPath, childDigest)
-	body, headers, status, err := c.requestManifest(ctx, manifestURL, bearer)
+	body, headers, status, err := c.requestManifest(ctx, ep, manifestURL, bearer)
 	if err == nil && status == http.StatusUnauthorized {
 		if wwwAuth := selectBearerWWWAuthenticate(headers); wwwAuth != "" {
 			if tok, terr := c.acquireMirrorToken(ctx, ep, wwwAuth, mirrorRepoPath); terr == nil {
-				body, headers, status, err = c.requestManifest(ctx, manifestURL, tok)
+				body, headers, status, err = c.requestManifest(ctx, ep, manifestURL, tok)
 			}
 		}
 	}
@@ -448,7 +606,7 @@ func (c *Client) fetchChildManifestConfigDigest(ctx context.Context, ep dockercl
 	return ""
 }
 
-func (c *Client) requestManifest(ctx context.Context, manifestURL, bearer string) ([]byte, http.Header, int, error) {
+func (c *Client) requestManifest(ctx context.Context, ep dockercli.MirrorEndpoint, manifestURL, bearer string) ([]byte, http.Header, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("创建请求失败: %w", err)
@@ -460,7 +618,7 @@ func (c *Client) requestManifest(ctx context.Context, manifestURL, bearer string
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 
-	resp, err := c.mirrorHTTPClient(bearer != "").Do(req)
+	resp, err := c.mirrorHTTPClient(ep, bearer != "").Do(req)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("请求失败: %w", err)
 	}
@@ -493,6 +651,9 @@ func (c *Client) acquireMirrorToken(ctx context.Context, ep dockercli.MirrorEndp
 	if err != nil {
 		return "", err
 	}
+	if err := validateCrossOriginMirrorTarget(ep, realmURL); err != nil {
+		return "", err
+	}
 	if scope == "" {
 		scope = fmt.Sprintf("repository:%s:pull", repoPath)
 	}
@@ -516,7 +677,7 @@ func (c *Client) acquireMirrorToken(ctx context.Context, ep dockercli.MirrorEndp
 		req.SetBasicAuth(cred.Username, cred.Password)
 	}
 
-	resp, err := c.mirrorHTTPClient(hasCred).Do(req)
+	resp, err := c.mirrorHTTPClient(ep, hasCred).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("认证请求失败: %w", err)
 	}

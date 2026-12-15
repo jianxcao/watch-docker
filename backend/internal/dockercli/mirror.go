@@ -88,25 +88,32 @@ func (e MirrorEndpoint) RepoPath(repo string) string {
 	return trimmed
 }
 
-// ParseMirrorEndpoint 解析 mirror URL，保留 http/https 协议与路径前缀。
+// ParseMirrorEndpoint 解析 mirror URL，保留 http/https 协议与路径前缀，并拒绝非法协议、空主机名、userinfo 与查询参数。
 func ParseMirrorEndpoint(rawURL string) (MirrorEndpoint, bool) {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
 		return MirrorEndpoint{}, false
 	}
 	scheme := "https"
-	if strings.HasPrefix(strings.ToLower(s), "http://") {
-		scheme = "http"
-	}
-	if !strings.Contains(s, "://") {
+	if strings.Contains(s, "://") {
+		rawScheme, _, _ := strings.Cut(s, "://")
+		lowerScheme := strings.ToLower(strings.TrimSpace(rawScheme))
+		if lowerScheme != "http" && lowerScheme != "https" {
+			return MirrorEndpoint{}, false
+		}
+		scheme = lowerScheme
+	} else {
 		s = scheme + "://" + strings.TrimPrefix(s, "//")
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || u == nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return MirrorEndpoint{}, false
 	}
 	if u.Scheme != "" {
 		scheme = strings.ToLower(u.Scheme)
+	}
+	if scheme != "http" && scheme != "https" {
+		return MirrorEndpoint{}, false
 	}
 	return MirrorEndpoint{
 		Scheme:     scheme,

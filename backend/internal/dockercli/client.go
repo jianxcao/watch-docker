@@ -96,6 +96,8 @@ func (c *Client) watchDockerEvents(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 事件流断线重连前清空缓存，避免断连窗口期间漏收容器启停或镜像变更事件导致陈旧缓存
+		c.invalidateAllCaches()
 		if loopErr != nil {
 			select {
 			case <-ctx.Done():
@@ -110,6 +112,13 @@ func (c *Client) watchDockerEvents(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (c *Client) invalidateAllCaches() {
+	c.cacheMu.Lock()
+	clear(c.imageCache)
+	clear(c.startedCache)
+	c.cacheMu.Unlock()
 }
 
 func (c *Client) handleDockerEvent(msg events.Message) {

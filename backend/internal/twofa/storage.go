@@ -1,25 +1,37 @@
 package twofa
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/jianxcao/watch-docker/backend/internal/config"
 )
 
-// GetUserConfig 获取用户二次验证配置（读取线程安全的深拷贝配置）
-func GetUserConfig(username string) (*UserTwoFAConfig, error) {
-	cfg := config.Get()
+func normalizeUserKey(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
 
-	userCfg, exists := cfg.TwoFAConfig.Users[username]
-	if !exists {
-		return &UserTwoFAConfig{
-			IsSetup: false,
-		}, nil
+func lookupUserConfig(users map[string]config.TwoFAUserConfig, username string) (config.TwoFAUserConfig, bool) {
+	if users == nil {
+		return config.TwoFAUserConfig{}, false
 	}
+	if userCfg, exists := users[username]; exists {
+		return userCfg, true
+	}
+	lowerKey := normalizeUserKey(username)
+	if lowerKey != username {
+		if userCfg, exists := users[lowerKey]; exists {
+			return userCfg, true
+		}
+	}
+	return config.TwoFAUserConfig{}, false
+}
 
+func decodeUserConfig(userCfg config.TwoFAUserConfig) (*UserTwoFAConfig, error) {
 	result := &UserTwoFAConfig{
 		Method:    TwoFAMethod(userCfg.Method),
 		OTPSecret: userCfg.OTPSecret,
@@ -53,18 +65,41 @@ func GetUserConfig(username string) (*UserTwoFAConfig, error) {
 	return result, nil
 }
 
-// SaveUserConfig 线程安全地更新并持久化用户二次验证配置
-func SaveUserConfig(username string, userConfig *UserTwoFAConfig) error {
-	var credStrings []string
-	if len(userConfig.WebAuthnCredentials) > 0 {
-		credStrings = make([]string, 0, len(userConfig.WebAuthnCredentials))
-		for _, credWithRPID := range userConfig.WebAuthnCredentials {
-			data, err := json.Marshal(credWithRPID)
-			if err != nil {
-				return fmt.Errorf("marshal webauthn credential: %w", err)
-			}
-			credStrings = append(credStrings, base64.StdEncoding.EncodeToString(data))
+func encodeCredentials(creds []WebAuthnCredentialWithRPID) ([]string, error) {
+	if len(creds) == 0 {
+		return nil, nil
+	}
+	credStrings := make([]string, 0, len(creds))
+	for _, credWithRPID := range creds {
+		credWithRPID.RPID = strings.ToLower(strings.TrimSpace(credWithRPID.RPID))
+		data, err := json.Marshal(credWithRPID)
+		if err != nil {
+			return nil, fmt.Errorf("marshal webauthn credential: %w", err)
 		}
+		credStrings = append(credStrings, base64.StdEncoding.EncodeToString(data))
+	}
+	return credStrings, nil
+}
+
+// GetUserConfig 获取用户二次验证配置（读取线程安全的深拷贝配置，兼容 Viper 加载后的小写键）
+func GetUserConfig(username string) (*UserTwoFAConfig, error) {
+	cfg := config.Get()
+
+	userCfg, exists := lookupUserConfig(cfg.TwoFAConfig.Users, username)
+	if !exists {
+		return &UserTwoFAConfig{
+			IsSetup: false,
+		}, nil
+	}
+
+	return decodeUserConfig(userCfg)
+}
+
+// SaveUserConfig 线程安全地更新并持久化用户二次验证配置（统一按小写规范化键存储）
+func SaveUserConfig(username string, userConfig *UserTwoFAConfig) error {
+	credStrings, err := encodeCredentials(userConfig.WebAuthnCredentials)
+	if err != nil {
+		return err
 	}
 
 	configUserCfg := config.TwoFAUserConfig{
@@ -73,14 +108,98 @@ func SaveUserConfig(username string, userConfig *UserTwoFAConfig) error {
 		WebAuthnCredentials: credStrings,
 	}
 
+	normKey := normalizeUserKey(username)
 	return config.Update(func(cfg *config.Config) error {
 		if cfg.TwoFAConfig.Users == nil {
 			cfg.TwoFAConfig.Users = make(map[string]config.TwoFAUserConfig)
 		}
-		if !userConfig.IsSetup && userConfig.Method == "" && userConfig.OTPSecret == "" && len(credStrings) == 0 {
+		if normKey != username {
 			delete(cfg.TwoFAConfig.Users, username)
+		}
+		if !userConfig.IsSetup && userConfig.Method == "" && userConfig.OTPSecret == "" && len(credStrings) == 0 {
+			delete(cfg.TwoFAConfig.Users, normKey)
 		} else {
-			cfg.TwoFAConfig.Users[username] = configUserCfg
+			cfg.TwoFAConfig.Users[normKey] = configUserCfg
+		}
+		return nil
+	})
+}
+
+// AppendWebAuthnCredential 在单次配置更新事务中原子追加 WebAuthn 凭据并清理旧 OTP 密钥
+func AppendWebAuthnCredential(username string, cred WebAuthnCredentialWithRPID) error {
+	cred.RPID = strings.ToLower(strings.TrimSpace(cred.RPID))
+	normKey := normalizeUserKey(username)
+	return config.Update(func(cfg *config.Config) error {
+		if cfg.TwoFAConfig.Users == nil {
+			cfg.TwoFAConfig.Users = make(map[string]config.TwoFAUserConfig)
+		}
+		existingCfg, exists := lookupUserConfig(cfg.TwoFAConfig.Users, username)
+		var decoded *UserTwoFAConfig
+		var err error
+		if exists {
+			decoded, err = decodeUserConfig(existingCfg)
+			if err != nil {
+				return err
+			}
+		} else {
+			decoded = &UserTwoFAConfig{}
+		}
+		decoded.Method = MethodWebAuthn
+		decoded.OTPSecret = ""
+		decoded.WebAuthnCredentials = append(decoded.WebAuthnCredentials, cred)
+		decoded.IsSetup = true
+
+		credStrings, err := encodeCredentials(decoded.WebAuthnCredentials)
+		if err != nil {
+			return err
+		}
+		if normKey != username {
+			delete(cfg.TwoFAConfig.Users, username)
+		}
+		cfg.TwoFAConfig.Users[normKey] = config.TwoFAUserConfig{
+			Method:              string(MethodWebAuthn),
+			OTPSecret:           "",
+			WebAuthnCredentials: credStrings,
+		}
+		return nil
+	})
+}
+
+// UpdateWebAuthnCredentialSignCount 在登录成功后持久化最新 SignCount
+func UpdateWebAuthnCredentialSignCount(username, rpid string, credID []byte, signCount uint32) error {
+	normKey := normalizeUserKey(username)
+	return config.Update(func(cfg *config.Config) error {
+		existingCfg, exists := lookupUserConfig(cfg.TwoFAConfig.Users, username)
+		if !exists {
+			return nil
+		}
+		decoded, err := decodeUserConfig(existingCfg)
+		if err != nil {
+			return err
+		}
+		updated := false
+		for i := range decoded.WebAuthnCredentials {
+			if strings.EqualFold(decoded.WebAuthnCredentials[i].RPID, rpid) &&
+				bytes.Equal(decoded.WebAuthnCredentials[i].Credential.ID, credID) {
+				decoded.WebAuthnCredentials[i].Credential.Authenticator.SignCount = signCount
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			return nil
+		}
+		credStrings, err := encodeCredentials(decoded.WebAuthnCredentials)
+		if err != nil {
+			return err
+		}
+		if normKey != username {
+			delete(cfg.TwoFAConfig.Users, username)
+		}
+		cfg.TwoFAConfig.Users[normKey] = config.TwoFAUserConfig{
+			Method:              existingCfg.Method,
+			OTPSecret:           existingCfg.OTPSecret,
+			WebAuthnCredentials: credStrings,
 		}
 		return nil
 	})
@@ -104,7 +223,7 @@ func GetUserCredentialsForRPID(username, rpid string) ([]webauthn.Credential, er
 
 	var credentials []webauthn.Credential
 	for _, credWithRPID := range userConfig.WebAuthnCredentials {
-		if credWithRPID.RPID == rpid {
+		if strings.EqualFold(credWithRPID.RPID, rpid) {
 			credentials = append(credentials, credWithRPID.Credential)
 		}
 	}
@@ -128,7 +247,7 @@ func IsUserSetupForMethod(username string, method TwoFAMethod, rpid string) (boo
 		return userConfig.OTPSecret != "", nil
 	case MethodWebAuthn:
 		for _, credWithRPID := range userConfig.WebAuthnCredentials {
-			if credWithRPID.RPID == rpid {
+			if strings.EqualFold(credWithRPID.RPID, rpid) {
 				return true, nil
 			}
 		}

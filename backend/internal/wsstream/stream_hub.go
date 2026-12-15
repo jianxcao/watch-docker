@@ -55,11 +55,16 @@ func isNormalCloseError(err error) bool {
 		strings.Contains(errMsg, "read/write on closed pipe")
 }
 
+type registerRequest[T MessageType] struct {
+	client   *Client[T]
+	accepted chan bool
+}
+
 // StreamHub 管理单个数据源的多个客户端连接（泛型版本）
 type StreamHub[T MessageType] struct {
 	source         StreamSource[T]
 	clients        map[*Client[T]]bool
-	register       chan *Client[T]
+	register       chan registerRequest[T]
 	unregister     chan *Client[T]
 	mu             sync.RWMutex
 	ctx            context.Context
@@ -79,7 +84,7 @@ func NewStreamHub[T MessageType](source StreamSource[T], manager *StreamManager[
 	return &StreamHub[T]{
 		source:        source,
 		clients:       make(map[*Client[T]]bool),
-		register:      make(chan *Client[T]),
+		register:      make(chan registerRequest[T]),
 		unregister:    make(chan *Client[T]),
 		ctx:           ctx,
 		cancel:        cancel,
@@ -94,9 +99,10 @@ func NewStreamHub[T MessageType](source StreamSource[T], manager *StreamManager[
 // Run 启动 Hub 的主循环
 func (h *StreamHub[T]) Run() {
 	defer func() {
-		h.mu.RLock()
+		h.mu.Lock()
+		h.closing.Store(true)
 		started := h.sourceStarted
-		h.mu.RUnlock()
+		h.mu.Unlock()
 		if !started && h.source != nil {
 			_ = h.source.Stop()
 		}
@@ -111,19 +117,24 @@ func (h *StreamHub[T]) Run() {
 
 	for {
 		select {
-		case client := <-h.register:
+		case req := <-h.register:
+			client := req.client
 			if h.closing.Load() || (h.manager != nil && h.manager.IsClosed()) {
-				close(client.send)
-				if client.conn != nil {
-					_ = client.conn.Close()
-				}
+				req.accepted <- false
 				continue
 			}
 			h.mu.Lock()
+			if h.closing.Load() || (h.manager != nil && h.manager.IsClosed()) {
+				h.mu.Unlock()
+				req.accepted <- false
+				continue
+			}
 			h.clients[client] = true
 			clientCount := len(h.clients)
 			alreadyStarted := h.sourceStarted
 			h.mu.Unlock()
+
+			req.accepted <- true
 
 			logger.Logger.Debug("客户端已注册",
 				zap.String("key", h.key),
@@ -141,6 +152,9 @@ func (h *StreamHub[T]) Run() {
 				close(client.send)
 			}
 			clientCount := len(h.clients)
+			if clientCount == 0 {
+				h.closing.Store(true)
+			}
 			h.mu.Unlock()
 
 			logger.Logger.Debug("客户端已注销",
@@ -157,6 +171,7 @@ func (h *StreamHub[T]) Run() {
 		case <-h.sourceDone:
 			logger.Logger.Debug("数据源读取结束，关闭所有客户端发送通道以刷出尾部帧", zap.String("key", h.key))
 			h.mu.Lock()
+			h.closing.Store(true)
 			for client := range h.clients {
 				close(client.send)
 			}
@@ -168,6 +183,7 @@ func (h *StreamHub[T]) Run() {
 		case <-h.ctx.Done():
 			logger.Logger.Debug("StreamHub 被取消", zap.String("key", h.key))
 			h.mu.Lock()
+			h.closing.Store(true)
 			for client := range h.clients {
 				close(client.send)
 				client.conn.Close()
@@ -183,7 +199,7 @@ func (h *StreamHub[T]) Run() {
 // startStreamSource 启动数据源并读取数据
 func (h *StreamHub[T]) startStreamSource() {
 	h.mu.Lock()
-	if h.sourceStarted {
+	if h.sourceStarted || h.closing.Load() || h.ctx.Err() != nil {
 		h.mu.Unlock()
 		return
 	}
@@ -300,14 +316,25 @@ func (h *StreamHub[T]) closeAllClients() {
 	})
 }
 
-// RegisterClient 安全注册客户端（若 Hub 或管理器已退出则返回 false，避免永久阻塞）
+// RegisterClient 安全注册客户端（若 Hub 或管理器已退出则返回 false，避免永久阻塞且不关闭调用方连接）
 func (h *StreamHub[T]) RegisterClient(client *Client[T]) bool {
 	if h.IsClosed() || (h.manager != nil && h.manager.IsClosed()) {
 		return false
 	}
+	req := registerRequest[T]{
+		client:   client,
+		accepted: make(chan bool, 1),
+	}
 	select {
-	case h.register <- client:
-		return true
+	case h.register <- req:
+		select {
+		case ok := <-req.accepted:
+			return ok
+		case <-h.ctx.Done():
+			return false
+		case <-h.done:
+			return false
+		}
 	case <-h.ctx.Done():
 		return false
 	case <-h.done:

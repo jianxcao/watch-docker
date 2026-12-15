@@ -89,3 +89,20 @@ func TestLogLevelParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseAllSubscribersRejectsSubsequentSubscribe(t *testing.T) {
+	ReopenSubscribers()
+	t.Cleanup(ReopenSubscribers)
+
+	ch1 := Subscribe()
+	CloseAllSubscribers()
+
+	if _, ok := <-ch1; ok {
+		t.Fatal("expected existing subscriber channel to be closed")
+	}
+
+	ch2 := Subscribe()
+	if _, ok := <-ch2; ok {
+		t.Fatal("expected Subscribe after CloseAllSubscribers to return an immediately closed channel")
+	}
+}

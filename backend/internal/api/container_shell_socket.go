@@ -208,17 +208,19 @@ func (s *Server) handleContainerShellWebSocket() gin.HandlerFunc {
 				switch messageType {
 				case websocket.TextMessage:
 					var msg ContainerShellMessage
-					if err := json.Unmarshal(message, &msg); err == nil && msg.Type == "resize" && msg.Rows > 0 && msg.Cols > 0 {
-						resizeErr := s.docker.ContainerExecResize(execCtx, execID.ID, client.ExecResizeOptions{
-							Height: uint(msg.Rows),
-							Width:  uint(msg.Cols),
-						})
-						if resizeErr != nil {
-							logger.Logger.Warn("Failed to resize terminal",
-								zap.String("execID", execID.ID),
-								zap.Uint16("rows", msg.Rows),
-								zap.Uint16("cols", msg.Cols),
-								zap.Error(resizeErr))
+					if err := json.Unmarshal(message, &msg); err == nil && msg.Type == "resize" {
+						if msg.Rows > 0 && msg.Cols > 0 {
+							resizeErr := s.docker.ContainerExecResize(execCtx, execID.ID, client.ExecResizeOptions{
+								Height: uint(msg.Rows),
+								Width:  uint(msg.Cols),
+							})
+							if resizeErr != nil {
+								logger.Logger.Warn("Failed to resize terminal",
+									zap.String("execID", execID.ID),
+									zap.Uint16("rows", msg.Rows),
+									zap.Uint16("cols", msg.Cols),
+									zap.Error(resizeErr))
+							}
 						}
 					} else if err == nil && msg.Type == "input" {
 						if _, err := execAttach.Conn.Write([]byte(msg.Data)); err != nil {

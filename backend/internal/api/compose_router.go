@@ -201,13 +201,19 @@ func (s *Server) handleGetProjectYaml() gin.HandlerFunc {
 			return
 		}
 
+		if err := composecli.ValidateProjectName(projectName); err != nil {
+			s.logger.Warn("invalid projectName parameter", zap.String("projectName", projectName), zap.Error(err))
+			c.JSON(http.StatusOK, NewErrorResCode(CodeInvalidRequest, err.Error()))
+			return
+		}
+
 		if composeFile == "" {
 			s.logger.Error("missing composeFile parameter")
 			c.JSON(http.StatusOK, NewErrorResCode(CodeInvalidRequest, "缺少 composeFile 参数"))
 			return
 		}
 
-		yamlContent, err := s.composeClient.GetProjectYaml(composeFile)
+		yamlContent, err := s.composeClient.GetProjectYamlForProject(c.Request.Context(), projectName, composeFile)
 		if err != nil {
 			s.logger.Error("get project yaml failed",
 				zap.String("projectName", projectName),

@@ -2,10 +2,13 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -19,16 +22,87 @@ import (
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.uber.org/zap"
 )
 
+// ErrSelfUpdateNotSupported 当尝试原地更新 watch-docker 自身容器时返回，避免停止自身导致服务离线。
+var ErrSelfUpdateNotSupported = errors.New("不支持自动更新 watch-docker 自身容器，请通过外部编排或手动重建更新")
+
+var hexContainerIDRegexp = regexp.MustCompile(`(?i)\b([0-9a-f]{64})\b`)
+
 type Updater struct {
-	docker      *dockercli.Client
-	updateLocks sync.Map // map[string]*sync.Mutex - key 为归一化后的 64 位完整容器 ID
+	docker            *dockercli.Client
+	updateLocks       sync.Map // map[string]*sync.Mutex - key 为归一化后的 64 位完整容器 ID
+	selfContainerIDFn func() string
 }
 
 func New(d *dockercli.Client) *Updater { return &Updater{docker: d} }
+
+func detectSelfContainerID() string {
+	for _, procPath := range []string{"/proc/self/mountinfo", "/proc/self/cgroup"} {
+		data, err := os.ReadFile(procPath)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, "docker") && !strings.Contains(lower, "containerd") && !strings.Contains(lower, "containers") {
+				continue
+			}
+			if m := hexContainerIDRegexp.FindStringSubmatch(line); len(m) == 2 {
+				return strings.ToLower(m[1])
+			}
+		}
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		if host, err := os.Hostname(); err == nil {
+			host = strings.ToLower(strings.TrimSpace(host))
+			if len(host) >= 12 && isHexString(host) {
+				return host
+			}
+		}
+	}
+	return ""
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsSelfContainer 判断目标容器 ID 是否为当前 watch-docker 自身容器。
+func (u *Updater) IsSelfContainer(containerID string) bool {
+	target := strings.ToLower(strings.TrimSpace(containerID))
+	if target == "" {
+		return false
+	}
+	var selfID string
+	if u != nil && u.selfContainerIDFn != nil {
+		selfID = strings.ToLower(strings.TrimSpace(u.selfContainerIDFn()))
+	} else {
+		selfID = detectSelfContainerID()
+	}
+	if selfID == "" {
+		return false
+	}
+	if target == selfID {
+		return true
+	}
+	if len(selfID) >= 12 && len(target) >= 12 {
+		return strings.HasPrefix(target, selfID) || strings.HasPrefix(selfID, target)
+	}
+	return false
+}
 
 func (u *Updater) getContainerLock(containerID string) *sync.Mutex {
 	lockInterface, _ := u.updateLocks.LoadOrStore(containerID, &sync.Mutex{})
@@ -64,6 +138,10 @@ func (u *Updater) UpdateContainerWithProgress(ctx context.Context, containerID, 
 	lockedInfo, err := u.docker.InspectContainer(ctx, canonicalID)
 	if err != nil {
 		return "", fmt.Errorf("inspect: %w", err)
+	}
+	if u.IsSelfContainer(lockedInfo.ID) {
+		logger.Logger.Warn("拒绝原地更新 watch-docker 自身容器", zap.String("containerID", lockedInfo.ID))
+		return "", ErrSelfUpdateNotSupported
 	}
 
 	var targetPlatform *ocispec.Platform
@@ -165,16 +243,18 @@ func (u *Updater) UpdateContainerWithProgress(ctx context.Context, containerID, 
 }
 
 type updateContext struct {
-	containerID   string
-	imageRef      string
-	oldInfo       container.InspectResponse
-	oldImage      *image.InspectResponse
-	oldName       string
-	backupName     string
-	newID          string
-	wasRunning     bool
-	extraNetworks  map[string]*network.EndpointSettings
-	targetPlatform *ocispec.Platform
+	containerID            string
+	imageRef               string
+	oldInfo                container.InspectResponse
+	stoppedNetworkSettings *container.NetworkSettings
+	ipvlanNetworks         map[string]bool
+	oldImage               *image.InspectResponse
+	oldName                string
+	backupName             string
+	newID                  string
+	wasRunning             bool
+	extraNetworks          map[string]*network.EndpointSettings
+	targetPlatform         *ocispec.Platform
 }
 
 const maxRetries = 3
@@ -248,9 +328,24 @@ func (u *Updater) prepareOldContainer(ctx context.Context, uctx *updateContext) 
 		return false, err
 	}
 
+	// 识别 ipvlan 网络（ipvlan 驱动禁止在重建/连接时指定自定义 MAC 地址）
+	if oldInfo.NetworkSettings != nil && len(oldInfo.NetworkSettings.Networks) > 0 && u.docker != nil && u.docker.GetDockerClient() != nil {
+		uctx.ipvlanNetworks = make(map[string]bool)
+		for netName := range oldInfo.NetworkSettings.Networks {
+			if netName == "bridge" || netName == "host" || netName == "none" {
+				continue
+			}
+			if netRes, nerr := u.docker.GetDockerClient().NetworkInspect(ctx, netName, client.NetworkInspectOptions{}); nerr == nil {
+				if strings.EqualFold(netRes.Network.Driver, "ipvlan") {
+					uctx.ipvlanNetworks[netName] = true
+				}
+			}
+		}
+	}
+
 	// 使用脱离调用方 ctx 的检查上下文，仅确认 errdefs.IsNotFound 时才判定为 --rm 自动移除
 	checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	_, inspErr := u.docker.InspectContainer(checkCtx, uctx.containerID)
+	stoppedInfo, inspErr := u.docker.InspectContainer(checkCtx, uctx.containerID)
 	checkCancel()
 	if inspErr != nil {
 		if errdefs.IsNotFound(inspErr) {
@@ -261,6 +356,9 @@ func (u *Updater) prepareOldContainer(ctx context.Context, uctx *updateContext) 
 		}
 		u.restartOldIfStopped(ctx, uctx)
 		return false, fmt.Errorf("post-stop inspect: %w", inspErr)
+	}
+	if stoppedInfo.NetworkSettings != nil {
+		uctx.stoppedNetworkSettings = stoppedInfo.NetworkSettings
 	}
 
 	uctx.backupName = fmt.Sprintf("%s-old-%d", uctx.oldName, time.Now().UnixNano())
@@ -587,13 +685,37 @@ func (u *Updater) buildNewContainerConfigs(uctx *updateContext) (*container.Conf
 			}
 			newHostCfg.NetworkMode = container.NetworkMode(primaryName)
 
+			isDockerGeneratedBridgeMAC := func(ep *network.EndpointSettings) bool {
+				if ep == nil || len(ep.MacAddress) != 6 || !ep.IPAddress.IsValid() || !ep.IPAddress.Is4() {
+					return false
+				}
+				ip4 := ep.IPAddress.As4()
+				return ep.MacAddress[0] == 0x02 && ep.MacAddress[1] == 0x42 &&
+					ep.MacAddress[2] == ip4[0] && ep.MacAddress[3] == ip4[1] &&
+					ep.MacAddress[4] == ip4[2] && ep.MacAddress[5] == ip4[3]
+			}
+
 			sanitizeEndpoint := func(netName string, ep *network.EndpointSettings) *network.EndpointSettings {
 				if ep == nil {
 					return &network.EndpointSettings{}
 				}
+				// 仅保留用户显式配置的 MAC 地址：
+				// - ipvlan 驱动禁止指定 MAC；
+				// - 容器运行态的 ep.MacAddress 为 Docker 自动派生的运行时数据，容器停机后 Inspect 才会清空动态值；
+				// - 对 --rm 停机即删场景，过滤 Docker 按 IPv4 确定性派生的 02:42:<IPv4> 动态 MAC 防止 L2 冲突。
 				var mac network.HardwareAddr
-				if len(ep.MacAddress) > 0 {
-					mac = slices.Clone(ep.MacAddress)
+				if !uctx.ipvlanNetworks[netName] {
+					if uctx.stoppedNetworkSettings != nil && uctx.stoppedNetworkSettings.Networks != nil {
+						if stoppedEp := uctx.stoppedNetworkSettings.Networks[netName]; stoppedEp != nil && len(stoppedEp.MacAddress) > 0 {
+							mac = slices.Clone(stoppedEp.MacAddress)
+						}
+					} else if !uctx.wasRunning {
+						if len(ep.MacAddress) > 0 {
+							mac = slices.Clone(ep.MacAddress)
+						}
+					} else if len(ep.MacAddress) > 0 && !isDockerGeneratedBridgeMAC(ep) {
+						mac = slices.Clone(ep.MacAddress)
+					}
 				}
 				if netName == "bridge" {
 					// Docker 26+ 禁止默认 bridge 网络携带 Aliases/IPAMConfig/Links
