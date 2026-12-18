@@ -20,7 +20,7 @@ COPY frontend/ .
 RUN pnpm build
 
 # 后端构建阶段（在构建机原生架构通过 Go 交叉编译目标平台二进制）
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS backend-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS backend-builder
 
 # 添加平台参数，由 Docker buildx 自动提供
 ARG TARGETPLATFORM

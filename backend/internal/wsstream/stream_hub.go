@@ -327,14 +327,9 @@ func (h *StreamHub[T]) RegisterClient(client *Client[T]) bool {
 	}
 	select {
 	case h.register <- req:
-		select {
-		case ok := <-req.accepted:
-			return ok
-		case <-h.ctx.Done():
-			return false
-		case <-h.done:
-			return false
-		}
+		// 请求已被 Run 接收，Run 必定会回写 accepted（带缓冲，不会阻塞），
+		// 不能与 h.done 竞争，否则源瞬间结束时会把已接受的注册误判为失败。
+		return <-req.accepted
 	case <-h.ctx.Done():
 		return false
 	case <-h.done:
