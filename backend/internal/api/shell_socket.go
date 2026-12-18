@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -226,7 +228,12 @@ func (s *Server) handleShellWebSocket() gin.HandlerFunc {
 				default:
 					n, err := ptmx.Read(buf)
 					if err != nil {
-						if err != io.EOF {
+						// PTY slave 关闭后 Linux 会返回 EIO；WebSocket 断开后关闭 ptmx
+						// 也可能得到 os.ErrClosed，这些都属于终端正常结束。
+						if !errors.Is(err, io.EOF) &&
+							!errors.Is(err, syscall.EIO) &&
+							!errors.Is(err, os.ErrClosed) &&
+							ctx.Err() == nil {
 							logger.Logger.Debug("Error reading from PTY", zap.Error(err))
 						}
 						return
